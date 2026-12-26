@@ -358,6 +358,8 @@ class _ScanScreenState extends State<ScanScreen> {
       return;
     }
 
+    await widget.controller.beepService.playSaveSuccessBeep();
+    if (!mounted) return;
     setState(() {
       _isRecording = true;
       _isCancelingSlide = false;
@@ -406,6 +408,8 @@ class _ScanScreenState extends State<ScanScreen> {
       return;
     }
 
+    // Keep mic open briefly (300ms) so the last spoken word is never clipped
+    await Future<void>.delayed(const Duration(milliseconds: 300));
     final audioPath = await _recorder.stopRecording();
     if (mounted) {
       setState(() {

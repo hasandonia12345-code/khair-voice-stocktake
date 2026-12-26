@@ -10,10 +10,10 @@ void main() {
   group('GeminiVoiceService - Response Parsing & Error Handling', () {
     test('Parses valid JSON response from Gemini Flash API', () async {
       final client = MockClient((request) async {
-        expect(request.url.toString(), contains('gemini-2.5-flash:generateContent'));
+        expect(request.url.toString(), contains('gemini-3.5-flash-lite:generateContent'));
         final body = jsonDecode(request.body) as Map<String, dynamic>;
         expect(body['generationConfig']['responseMimeType'], 'application/json');
-        expect(body['generationConfig']['temperature'], 0.1);
+        expect(body['generationConfig']['temperature'], 0.0);
 
         return http.Response(
           jsonEncode({

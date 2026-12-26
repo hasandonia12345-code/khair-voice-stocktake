@@ -41,9 +41,9 @@ class AudioRecorderService {
 
     const config = RecordConfig(
       encoder: AudioEncoder.aacLc,
-      sampleRate: 16000,
+      sampleRate: 44100,
       numChannels: 1,
-      bitRate: 48000,
+      bitRate: 96000,
     );
 
     await _recorder.start(config, path: path);

@@ -1,0 +1,141 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:khair_voice_stocktake/services/local_arabic_parser.dart';
+
+void main() {
+  final parser = LocalArabicParser();
+
+  group('LocalArabicParser - Syrian & Arabic Supermarket Sentences', () {
+    test('1. شاي العروسة 250 غرام، كرتونتين ضرب 12، مبيع 28 ألف، جملة 23 ألف', () {
+      final res = parser.parse(
+        'شاي العروسة 250 غرام، كرتونتين ضرب 12، مبيع 28 ألف، جملة 23 ألف',
+      );
+      expect(res.name, contains('شاي العروسة 250 غرام'));
+      expect(res.quantity, 24);
+      expect(res.unit, 'piece');
+      expect(res.price, 28000);
+      expect(res.priceCurrency, 'syp');
+      expect(res.cost, 23000);
+      expect(res.costCurrency, 'syp');
+      expect(res.category, 'مشروبات');
+      expect(res.missingFields, isEmpty);
+    });
+
+    test('2. زيت دوار الشمس 1 لتر، 18 قنينة، سعر 2 دولار ونص، تكلفة دولارين', () {
+      final res = parser.parse(
+        'زيت دوار الشمس 1 لتر، 18 قنينة، سعر 2 دولار ونص، تكلفة دولارين',
+      );
+      expect(res.name, contains('زيت دوار الشمس 1 لتر'));
+      expect(res.quantity, 18);
+      expect(res.unit, 'piece');
+      expect(res.price, 2.5);
+      expect(res.priceCurrency, 'usd');
+      expect(res.cost, 2.0);
+      expect(res.costCurrency, 'usd');
+      expect(res.category, 'زيوت وسمنة');
+    });
+
+    test('3. Arabic-Indic numerals and thousand separators', () {
+      final res = parser.parse(
+        'معجون أسنان سيجنال 100 مل، ١٥ علبة، سعر ٢٥,٠٠٠ ليرة، شراء ٢٠,٠٠٠ ليرة',
+      );
+      expect(res.name, contains('100 مل'));
+      expect(res.quantity, 15);
+      expect(res.price, 25000);
+      expect(res.cost, 20000);
+      expect(res.priceCurrency, 'syp');
+    });
+
+    test('4. Dozen quantity (دزينة) and spoken thousands (ألفين ونص)', () {
+      final res = parser.parse(
+        'بسكويت أولكر 80 غرام، دزينة، سعر ألفين ونص، جملة ألفين',
+      );
+      expect(res.quantity, 12);
+      expect(res.price, 2500);
+      expect(res.cost, 2000);
+      expect(res.category, 'سكاكر وشوكولا');
+    });
+
+    test('5. Two dozens (دزينتين) with missing cost', () {
+      final res = parser.parse(
+        'عصير برتقال 330 مل، دزينتين، مبيع 6 آلاف',
+      );
+      expect(res.quantity, 24);
+      expect(res.price, 6000);
+      expect(res.cost, isNull);
+      expect(res.missingFields, contains('cost'));
+    });
+
+    test('6. Half dozen (نص دزينة) and mixed currencies (USD price, SYP cost)', () {
+      final res = parser.parse(
+        'تونة حدائق كاليفورنيا 160 غرام، نص دزينة، مبيع دولار ونص، تكلفة 18 ألف',
+      );
+      expect(res.quantity, 6);
+      expect(res.price, 1.5);
+      expect(res.priceCurrency, 'usd');
+      expect(res.cost, 18000);
+      expect(res.costCurrency, 'syp');
+      expect(res.category, 'معلبات');
+    });
+
+    test('7. Multi-carton multiplication (3 كراتين ضرب 6)', () {
+      final res = parser.parse(
+        'سائل جلي فيري 750 مل، 3 كراتين ضرب 6، سعر 35 ألف، راس مال 29 ألف',
+      );
+      expect(res.quantity, 18);
+      expect(res.price, 35000);
+      expect(res.cost, 29000);
+      expect(res.category, 'منظفات');
+    });
+
+    test('8. Bulk kilo item sets unit to kg', () {
+      final res = parser.parse(
+        'جبنة عكاوي، 12 كيلو فرط، مبيع 95 ألف، مشتراه 80 ألف',
+      );
+      expect(res.quantity, 12);
+      expect(res.unit, 'kg');
+      expect(res.price, 95000);
+      expect(res.cost, 80000);
+      expect(res.category, 'ألبان وأجبان');
+    });
+
+    test('9. Spoken Arabic quantity (خمسة وعشرين حبة)', () {
+      final res = parser.parse(
+        'شوكولا كيت كات 45 غرام، خمسة وعشرين حبة، سعر 12 ألف، جملة 9500',
+      );
+      expect(res.quantity, 25);
+      expect(res.price, 12000);
+      expect(res.cost, 9500);
+    });
+
+    test('10. Half dollar price (نص دولار)', () {
+      final res = parser.parse(
+        'علكة إكسترا، 40 علبة، سعر نص دولار',
+      );
+      expect(res.quantity, 40);
+      expect(res.price, 0.5);
+      expect(res.priceCurrency, 'usd');
+      expect(res.cost, isNull);
+    });
+
+    test('11. Explicit quantity keyword (الكمية 30) and dollar cost', () {
+      final res = parser.parse(
+        'قهوة الحموي 200 غرام، الكمية 30، مبيع 3 دولار، تكلفة دولارين ونص',
+      );
+      expect(res.name, contains('200 غرام'));
+      expect(res.quantity, 30);
+      expect(res.price, 3.0);
+      expect(res.priceCurrency, 'usd');
+      expect(res.cost, 2.5);
+      expect(res.costCurrency, 'usd');
+    });
+
+    test('12. Empty input marks all core fields missing without fabricating', () {
+      final res = parser.parse('   ');
+      expect(res.name, isNull);
+      expect(res.price, isNull);
+      expect(res.cost, isNull);
+      expect(res.quantity, isNull);
+      expect(res.missingFields, containsAll(['name', 'quantity', 'price', 'cost']));
+    });
+  });
+}

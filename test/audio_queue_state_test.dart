@@ -11,6 +11,7 @@ import 'package:khair_voice_stocktake/state/stocktake_controller.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
   sqfliteFfiInit();
 
   test('Offline audio queue transitions: pending_audio -> parsed -> saved', () async {

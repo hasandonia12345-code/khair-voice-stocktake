@@ -5,8 +5,10 @@ class BeepService {
   static const MethodChannel _channel =
       MethodChannel('com.khairalsham.stocktake/tones');
 
-  final AudioPlayer _audioPlayer = AudioPlayer();
+  AudioPlayer? _audioPlayer;
   bool soundEnabled = true;
+
+  AudioPlayer get _player => _audioPlayer ??= AudioPlayer();
 
   Future<void> playNewBarcodeBeep() async {
     await HapticFeedback.mediumImpact();
@@ -33,12 +35,12 @@ class BeepService {
   }
 
   Future<void> playRecordedAudio(String filePath) async {
-    await _audioPlayer.stop();
-    await _audioPlayer.play(DeviceFileSource(filePath));
+    await _player.stop();
+    await _player.play(DeviceFileSource(filePath));
   }
 
   Future<void> stopRecordedAudio() async {
-    await _audioPlayer.stop();
+    await _audioPlayer?.stop();
   }
 
   Future<void> _invokeTone(String type) async {
@@ -51,6 +53,7 @@ class BeepService {
   }
 
   Future<void> dispose() async {
-    await _audioPlayer.dispose();
+    await _audioPlayer?.dispose();
+    _audioPlayer = null;
   }
 }

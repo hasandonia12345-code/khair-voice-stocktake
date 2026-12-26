@@ -254,7 +254,7 @@ class LocalArabicParser {
   }) {
     final kwPattern = keywords.map(RegExp.escape).join('|');
     final regex = RegExp(
-      '(?:^|[\s,])(?:$kwPattern)\s*[:\-]?\s*([^,]+)',
+      '(?:^|[\\s,])(?:$kwPattern)\\s*[:\\-]?\\s*([^,]+)',
     );
     final match = regex.firstMatch(text);
     if (match == null) return null;

@@ -25,7 +25,9 @@ jobs:
           cache: true
 
       - name: Ensure Android wrapper and launcher icons exist
-        run: flutter create --platforms=android --org com.khairalsham --project-name khair_voice_stocktake .
+        run: |
+          flutter create --platforms=android --org com.khairalsham --project-name khair_voice_stocktake .
+          rm -f test/widget_test.dart
 
       - name: Install dependencies
         run: flutter pub get

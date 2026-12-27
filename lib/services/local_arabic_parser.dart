@@ -140,18 +140,35 @@ class LocalArabicParser {
 
     var text = normalizeArabic(original);
 
-    // Extract cost & price clauses first
+    // 1. Extract cost & price clauses first (multi-word phrases before single words)
     final costMatch = _extractMoneyClause(
       text,
-      keywords: [
-        'تكلفة',
-        'تكلفته',
-        'كلفته',
-        'جملة',
-        'بالجملة',
-        'شراء',
-        'مشتراه',
+      keywords: const [
+        'بسعر التكلفة',
+        'بسعر الجملة',
+        'بسعر الشراء',
+        'سعر التكلفة',
+        'سعر تكلفة',
+        'سعر الجملة',
+        'سعر جملة',
+        'سعر الشراء',
+        'سعر شراء',
+        'سعر المشتراه',
+        'راس المال',
         'راس مال',
+        'التكلفة',
+        'تكلفتها',
+        'تكلفته',
+        'تكلفة',
+        'كلفتها',
+        'كلفته',
+        'بالجملة',
+        'الجملة',
+        'جملة',
+        'الشراء',
+        'مشتراها',
+        'مشتراه',
+        'شراء',
         'علينا',
       ],
     );
@@ -161,17 +178,29 @@ class LocalArabicParser {
 
     final priceMatch = _extractMoneyClause(
       text,
-      keywords: [
+      keywords: const [
+        'بسعر البيع',
+        'بسعر المبيع',
         'سعر البيع',
         'سعر المبيع',
-        'مبيع',
-        'مبيعه',
-        'المبيع',
-        'سعر',
-        'سعره',
-        'مفرق',
-        'بالمفرق',
+        'سعر المفرق',
+        'سعر بيع',
+        'سعر مبيع',
+        'سعر مفرق',
         'يباع ب',
+        'المبيع',
+        'مبيعها',
+        'مبيعه',
+        'مبيع',
+        'البيع',
+        'بيع',
+        'بالمفرق',
+        'المفرق',
+        'مفرق',
+        'السعر',
+        'سعرها',
+        'سعره',
+        'سعر',
         'يباع',
         'بـ',
       ],
@@ -180,7 +209,13 @@ class LocalArabicParser {
       text = _removeRange(text, priceMatch.start, priceMatch.end);
     }
 
-    // Extract quantity & unit without touching package sizes (e.g. 250 غرام, 1 لتر)
+    // 2. Extract explicit category clause (e.g. "تصنيف غذائيات") so it never leaks into name
+    final categoryMatch = _extractCategoryClause(text);
+    if (categoryMatch != null) {
+      text = _removeRange(text, categoryMatch.start, categoryMatch.end);
+    }
+
+    // 3. Extract quantity & unit without touching package sizes (e.g. 250 غرام, 1 لتر)
     final qtyResult = _extractQuantityAndUnit(text);
     if (qtyResult != null) {
       text = _removeRange(text, qtyResult.start, qtyResult.end);
@@ -194,7 +229,14 @@ class LocalArabicParser {
     final priceCurrency = priceMatch?.currency ?? 'syp';
     final cost = costMatch?.amount;
     final costCurrency = costMatch?.currency ?? 'syp';
-    final category = inferCategory(name ?? original);
+
+    // Explicit spoken category ALWAYS wins over guessing from product name
+    final String category;
+    if (categoryMatch != null) {
+      category = _normalizeExplicitCategory(categoryMatch.value);
+    } else {
+      category = inferCategory(name ?? original);
+    }
 
     final missing = <String>[];
     if (name == null) missing.add('name');
@@ -242,8 +284,14 @@ class LocalArabicParser {
       (m) => '${m.group(1)}${m.group(2)}',
     );
 
-    // Replace Arabic comma and punctuation with standard comma
-    s = s.replaceAll('،', ',').replaceAll('؛', ',');
+    // Replace Arabic comma and sentence-ending punctuation with standard comma
+    // (preserves decimal dots like 2.5 and abbreviations like ل.س)
+    s = s
+        .replaceAll('،', ',')
+        .replaceAll('؛', ',')
+        .replaceAll('؟', ',')
+        .replaceAll('!', ',');
+    s = s.replaceAll(RegExp(r'\.(?=\s|$|,)'), ',');
     s = s.replaceAll(RegExp(r'\s+'), ' ').trim();
     return s;
   }
@@ -254,7 +302,7 @@ class LocalArabicParser {
   }) {
     final kwPattern = keywords.map(RegExp.escape).join('|');
     final regex = RegExp(
-      '(?:^|[\\s,])(?:$kwPattern)\\s*[:\\-]?\\s*([^,]+)',
+      '(?:^|[\\s,])و?(?:$kwPattern)\\s*[:\\-]?\\s*([^,]+)',
     );
     final match = regex.firstMatch(text);
     if (match == null) return null;
@@ -307,23 +355,30 @@ class LocalArabicParser {
       return _ParsedMoney(0.25, 'usd', quarterDollar.end);
     }
 
-    // Handle "الفين ونص" / "الفين" / "الف ونص" / "الف"
+    // Handle "الفين ونص" / "الفين و500" / "الفين" / "الف ونص" / "الف"
     final twoThousand = RegExp(
-      r'^الفين(?:\s+و\s*(?:نص|نصف|ربع|\d+))?(?:\s*(?:ليرة|ل\.س|سوري))?',
+      r'^الفين(?:\s+و\s*(?:(نص|نصف|ربع)|(\d+)))?(?:\s*(?:ليرة|ل\.س|سوري))?',
     ).firstMatch(p);
     if (twoThousand != null) {
       double val = 2000;
-      final s = twoThousand.group(0)!;
-      val += _extractTrailingFraction(s) * 1000;
+      if (twoThousand.group(1) != null) {
+        val += _extractTrailingFraction(twoThousand.group(1)!) * 1000;
+      } else if (twoThousand.group(2) != null) {
+        val += double.tryParse(twoThousand.group(2)!) ?? 0;
+      }
       return _ParsedMoney(val, 'syp', twoThousand.end);
     }
 
     final oneThousand = RegExp(
-      r'^الف(?:\s+و\s*(?:نص|نصف|ربع))?(?:\s*(?:ليرة|ل\.س|سوري))?',
+      r'^الف(?:\s+و\s*(?:(نص|نصف|ربع)|(\d+)))?(?:\s*(?:ليرة|ل\.س|سوري))?',
     ).firstMatch(p);
     if (oneThousand != null) {
       double val = 1000;
-      val += _extractTrailingFraction(oneThousand.group(0)!) * 1000;
+      if (oneThousand.group(1) != null) {
+        val += _extractTrailingFraction(oneThousand.group(1)!) * 1000;
+      } else if (oneThousand.group(2) != null) {
+        val += double.tryParse(oneThousand.group(2)!) ?? 0;
+      }
       return _ParsedMoney(val, 'syp', oneThousand.end);
     }
 
@@ -450,8 +505,9 @@ class LocalArabicParser {
     }
 
     // 3. Explicit piece/container count: "18 قنينة", "24 علبة", "10 حبات", "الكمية 15", "عدد 8"
+    // Negative lookahead prevents "الكمية 10 كيلوغرام" from being consumed as 'piece'
     final countRegex = RegExp(
-      r'(?:^|[\s,])(?:(?:الكمية|كمية|عدد|العدد)\s+(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s+(?:قنينة|قناني|علبة|علب|حبة|حبات|قطعة|قطع|كيس|اكياس|باكيت|باكيتات|ظرف|ظروف|عبوة|عبوات|قارورة|زجاجة|سطل|تنكة|رغيف|ربطة))(?=$|[\s,])',
+      r'(?:^|[\s,])(?:(?:الكمية|كمية|عدد|العدد)\s+(\d+(?:\.\d+)?)(?!\s*(?:كيلوغرام|كيلو\s+غرام|كيلوجرام|كيلو\s+جرام|كيلو|كغ|كجم))|(\d+(?:\.\d+)?)\s+(?:قنينة|قناني|علبة|علب|حبة|حبات|قطعة|قطع|كيس|اكياس|باكيت|باكيتات|ظرف|ظروف|عبوة|عبوات|قارورة|زجاجة|سطل|تنكة|رغيف|ربطة))(?=$|[\s,])',
     );
     final countMatch = countRegex.firstMatch(text);
     if (countMatch != null) {
@@ -467,24 +523,24 @@ class LocalArabicParser {
       }
     }
 
-    // 4. Explicit bulk kilo sales/stocktake: "بالكيلو 15 كيلو", "وزن 5 كيلو", "12 كيلو فرط", "كيلو" after comma
+    // 4. Bulk kilo stocktake: "10 كيلوغرام", "12 كيلو فرط", "وزن 5 كيلو", "الكمية 10 كيلو"
+    // Runs only when no piece/container count was found in steps 1-3.
     final kiloRegex = RegExp(
-      r'(?:^|[\s,])(?:(?:وزن|الوزن|كمية|الكمية)?\s*(\d+(?:\.\d+)?)\s*(?:كيلو|كغ|كجم)(?:\s*(?:فرط|بالكيلو))?|(?:بالكيلو|فرط))(?=$|[\s,])',
+      r'(?:^|[\s,])(?:(?:وزن|الوزن|كمية|الكمية)?\s*(\d+(?:\.\d+)?)\s*(?:كيلوغرام|كيلو\s+غرام|كيلوجرام|كيلو\s+جرام|كيلو|كغ|كجم)(?:\s*(?:فرط|بالكيلو))?|(?:بالكيلو|فرط))(?=$|[\s,])',
     );
     final kiloMatch = kiloRegex.firstMatch(text);
     if (kiloMatch != null) {
-      // Only treat as quantity if it's after a comma or has explicit bulk keyword,
-      // so "سكر 1 كيلو" keeps "1 كيلو" in product name unless marked فرط/بالكيلو/وزن.
       final matchedStr = kiloMatch.group(0)!;
+      final parsedNum = double.tryParse(kiloMatch.group(1) ?? '');
       final isExplicitBulk = matchedStr.contains('فرط') ||
           matchedStr.contains('بالكيلو') ||
           matchedStr.contains('وزن') ||
           matchedStr.contains('كمية') ||
-          matchedStr.trimLeft().startsWith(',');
+          matchedStr.trimLeft().startsWith(',') ||
+          (parsedNum != null && parsedNum > 1);
       if (isExplicitBulk) {
-        final qty = double.tryParse(kiloMatch.group(1) ?? '') ?? 1;
         return _QtyMatch(
-          quantity: qty,
+          quantity: parsedNum ?? 1,
           unit: 'kg',
           start: kiloMatch.start,
           end: kiloMatch.end,
@@ -492,17 +548,18 @@ class LocalArabicParser {
       }
     }
 
-    // 5. Spoken count before container word: "خمسة وعشرين حبة", "خمس علب"
+    // 5. Spoken count before container word or kilo: "خمسة وعشرين حبة", "خمس علب", "عشرة كيلوغرام"
     final spokenContainer = RegExp(
-      r'(?:^|[\s,])([^\d,]{2,25})\s+(?:قنينة|قناني|علبة|علب|حبة|حبات|قطعة|قطع|كيس|اكياس)(?=$|[\s,])',
+      r'(?:^|[\s,])([^\d,]{2,25})\s+(?:(كيلوغرام|كيلو\s+غرام|كيلوجرام|كيلو\s+جرام|كيلو|كغ|كجم)|قنينة|قناني|علبة|علب|حبة|حبات|قطعة|قطع|كيس|اكياس)(?=$|[\s,])',
     ).firstMatch(text);
     if (spokenContainer != null) {
       final words = spokenContainer.group(1)!.trim().split(RegExp(r'\s+'));
       final read = _readNumberFromTokens(words);
       if (read != null && read.nextIndex == words.length) {
+        final isKg = spokenContainer.group(2) != null;
         return _QtyMatch(
           quantity: read.value,
-          unit: 'piece',
+          unit: isKg ? 'kg' : 'piece',
           start: spokenContainer.start,
           end: spokenContainer.end,
         );
@@ -578,12 +635,41 @@ class LocalArabicParser {
     return '$before $after'.replaceAll(RegExp(r'\s+'), ' ').trim();
   }
 
+  _CategoryMatch? _extractCategoryClause(String text) {
+    final regex = RegExp(
+      r'(?:^|[\s,])و?(?:التصنيف|تصنيف|القسم|قسم|الفئة|فئة)\s*[:\-]?\s*([^,]+)',
+    );
+    final match = regex.firstMatch(text);
+    if (match == null) return null;
+    final val = (match.group(1) ?? '').replaceAll(RegExp(r'[.،؛]+$'), '').trim();
+    if (val.isEmpty) return null;
+    return _CategoryMatch(value: val, start: match.start, end: match.end);
+  }
+
+  String _normalizeExplicitCategory(String rawCategory) {
+    final cleaned = rawCategory.replaceAll(RegExp(r'[.،؛]+$'), '').trim();
+    if (cleaned.isEmpty) return 'عام';
+    final t = normalizeArabic(cleaned);
+    if (RegExp(r'غذائيات|مواد غذائية|غذائية').hasMatch(t)) {
+      return 'غذائيات';
+    }
+    if (RegExp(r'البان|البن.*اجب|اجبان|لبن.*جبن').hasMatch(t)) {
+      return 'ألبان وأجبان';
+    }
+    final inferred = inferCategory(t);
+    if (inferred != 'عام') {
+      return inferred;
+    }
+    return cleaned;
+  }
+
   String _cleanProductName(String text) {
     var s = text.replaceAll(',', ' ');
     s = s.replaceAll(RegExp(r'\s+'), ' ').trim();
-    // Remove leading/trailing stray conjunctions
-    s = s.replaceAll(RegExp(r'^(?:و|بـ)\s+'), '');
-    s = s.replaceAll(RegExp(r'\s+(?:و|بـ)$'), '');
+    // Remove leading/trailing stray conjunctions or punctuation
+    s = s.replaceAll(RegExp(r'^(?:و|بـ|\.)\s+'), '');
+    s = s.replaceAll(RegExp(r'\s+(?:و|بـ|\.)$'), '');
+    s = s.replaceAll(RegExp(r'[.،؛]+$'), '');
     return s.trim();
   }
 
@@ -601,7 +687,7 @@ class LocalArabicParser {
     if (RegExp(r'صابون|شامبو|مسحوق|غسيل|كلور|سائل جلي|منظف|فلاش|ديتول|محارم|فاين|حفاض').hasMatch(t)) {
       return 'منظفات';
     }
-    if (RegExp(r'حليب|لبن|لبنة|جبنة|جبن|قشطة|بيض').hasMatch(t)) {
+    if (RegExp(r'حليب|البان|لبن|لبنة|اجبان|جبنة|جبن|قشطة|بيض').hasMatch(t)) {
       return 'ألبان وأجبان';
     }
     if (RegExp(r'شوكولا|بسكويت|بسكوت|ويفر|شيبس|حلوى|علكة|مارشميلو|كيك|نوتيلا').hasMatch(t)) {
@@ -657,4 +743,15 @@ class _NumberRead {
   final double value;
   final int nextIndex;
   const _NumberRead(this.value, this.nextIndex);
+}
+
+class _CategoryMatch {
+  final String value;
+  final int start;
+  final int end;
+  const _CategoryMatch({
+    required this.value,
+    required this.start,
+    required this.end,
+  });
 }

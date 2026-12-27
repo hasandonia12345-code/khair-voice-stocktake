@@ -137,5 +137,48 @@ void main() {
       expect(res.quantity, isNull);
       expect(res.missingFields, containsAll(['name', 'quantity', 'price', 'cost']));
     });
+
+    test('13. Screenshot 1: سعر التكلفة + تصنيف stripped from name', () {
+      final res = parser.parse(
+        'لبن، 10 علب، مبيع 50، سعر التكلفة 1000، تصنيف البن وإجباء.',
+      );
+      expect(res.name, 'لبن');
+      expect(res.quantity, 10);
+      expect(res.unit, 'piece');
+      expect(res.price, 50);
+      expect(res.cost, 1000);
+      expect(res.category, 'ألبان وأجبان');
+      expect(res.missingFields, isEmpty);
+    });
+
+    test('14. Screenshot 2: 10 كيلوغرام + سعر المبيع + سعر التكلفة ألف + تصنيف غذائيات', () {
+      final res = parser.parse(
+        'حليب 10 كيلوغرام، سعر المبيع 50، سعر التكلفة ألف، تصنيف غذائيات.',
+      );
+      expect(res.name, 'حليب');
+      expect(res.quantity, 10);
+      expect(res.unit, 'kg');
+      expect(res.price, 50);
+      expect(res.cost, 1000);
+      expect(res.category, 'غذائيات');
+      expect(res.missingFields, isEmpty);
+    });
+
+    test('15. Definite articles, no commas, and الكمية N كيلوغرام', () {
+      final res1 = parser.parse('رز بسمتي 1 كيلو 5 اكياس سعر البيع 30 الف سعر الجملة 25 الف');
+      expect(res1.name, 'رز بسمتي 1 كيلو');
+      expect(res1.quantity, 5);
+      expect(res1.unit, 'piece');
+      expect(res1.price, 30000);
+      expect(res1.cost, 25000);
+
+      final res2 = parser.parse('سكر، الكمية 15 كيلوغرام، السعر 12 الف والتكلفة 10 الاف تصنيف غذائيات.');
+      expect(res2.name, 'سكر');
+      expect(res2.quantity, 15);
+      expect(res2.unit, 'kg');
+      expect(res2.price, 12000);
+      expect(res2.cost, 10000);
+      expect(res2.category, 'غذائيات');
+    });
   });
 }

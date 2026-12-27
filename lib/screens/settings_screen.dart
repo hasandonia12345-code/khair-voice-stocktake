@@ -124,6 +124,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
               const SizedBox(height: 10),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
+                title: const Text('الإرسال السريع بالخلفية (بدون انتظار الرد)'),
+                subtitle: const Text(
+                  'سجّل الصوت وانتقل للمادة التالية فوراً بينما يفرّغ Gemini التسجيلات بالخلفية للمراجعة لاحقاً',
+                ),
+                value: widget.controller.backgroundVoiceUpload,
+                onChanged: (v) =>
+                    widget.controller.updateSettings(backgroundVoiceUpload: v),
+              ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
                 title: const Text('الحفظ التلقائي عند مسح الباركود التالي'),
                 subtitle: const Text(
                   'يحفظ المادة المكتملة تلقائياً فور مسح باركود جديد',

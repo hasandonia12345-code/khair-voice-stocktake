@@ -14,7 +14,8 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   sqfliteFfiInit();
 
-  test('Offline audio queue transitions: pending_audio -> parsed -> saved', () async {
+  test('Offline audio queue transitions: pending_audio -> parsed -> saved',
+      () async {
     final tempDir = await Directory.systemTemp.createTemp('khair_queue_test');
     final fakeAudio = File('${tempDir.path}/sample.m4a');
     await fakeAudio.writeAsBytes([1, 2, 3, 4, 5]);
@@ -33,7 +34,8 @@ void main() {
                 'parts': [
                   {
                     'text': jsonEncode({
-                      'transcript': 'شاي العروسة 250 غرام كرتونتين ضرب 12 مبيع 28 ألف جملة 23 ألف',
+                      'transcript':
+                          'شاي العروسة 250 غرام كرتونتين ضرب 12 مبيع 28 ألف جملة 23 ألف',
                       'name': 'شاي العروسة 250 غرام',
                       'quantity': 24,
                       'unit': 'piece',
@@ -96,6 +98,104 @@ void main() {
     final saved = await controller.saveItem(afterParse);
     expect(saved.status, StocktakeItemStatus.saved);
     expect(controller.queueItems, isEmpty);
+
+    await db.close();
+    await tempDir.delete(recursive: true);
+  });
+
+  test(
+      'Background fire-and-forget upload processes multiple items sequentially then bulk saves',
+      () async {
+    final tempDir = await Directory.systemTemp.createTemp('khair_bg_test');
+    final audio1 = File('${tempDir.path}/a1.m4a');
+    final audio2 = File('${tempDir.path}/a2.m4a');
+    await audio1.writeAsBytes([1, 2, 3]);
+    await audio2.writeAsBytes([4, 5, 6]);
+
+    final db = StocktakeDb(
+      databaseFactory: databaseFactoryFfi,
+      customDbPath: inMemoryDatabasePath,
+    );
+
+    int callCount = 0;
+    final mockClient = MockClient((request) async {
+      callCount++;
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+      return http.Response(
+        jsonEncode({
+          'candidates': [
+            {
+              'content': {
+                'parts': [
+                  {
+                    'text': jsonEncode({
+                      'transcript': 'مادة رقم $callCount',
+                      'name': 'مادة رقم $callCount',
+                      'quantity': 10 * callCount,
+                      'unit': 'piece',
+                      'price': 15000 * callCount,
+                      'priceCurrency': 'syp',
+                      'cost': 12000 * callCount,
+                      'costCurrency': 'syp',
+                      'category': 'عام',
+                      'confidence': 0.95,
+                      'missingFields': <String>[],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        200,
+        headers: {'content-type': 'application/json; charset=utf-8'},
+      );
+    });
+
+    final controller = StocktakeController(
+      db: db,
+      geminiService: GeminiVoiceService(client: mockClient),
+    );
+    await controller.init(loadPreferences: false);
+    await controller.updateSettings(
+      geminiApiKey: 'demo-key',
+      backgroundVoiceUpload: true,
+      persist: false,
+    );
+
+    final zone = await controller.createZone('المستودع');
+
+    // Enqueue two items rapidly back-to-back without awaiting Gemini response
+    final q1 = await controller.enqueueAndProcessInBackground(
+      zoneId: zone.id,
+      barcode: '111111',
+      audioPath: audio1.path,
+    );
+    final q2 = await controller.enqueueAndProcessInBackground(
+      zoneId: zone.id,
+      barcode: '222222',
+      audioPath: audio2.path,
+    );
+
+    expect(q1.status, StocktakeItemStatus.pendingAudio);
+    expect(q2.status, StocktakeItemStatus.pendingAudio);
+    expect(controller.isBackgroundUploading, isTrue);
+
+    // Wait for background worker to finish both items
+    await controller.waitForBackgroundTasks();
+
+    expect(controller.isBackgroundUploading, isFalse);
+    expect(controller.pendingAudioCount, 0);
+    expect(controller.parsedReadyCount, 2);
+
+    // Bulk confirm & save all ready parsed items
+    final savedCount = await controller.saveAllReadyParsedItems();
+    expect(savedCount, 2);
+    expect(controller.totalReviewQueueCount, 0);
+
+    final allItems = await controller.getAllItems();
+    expect(allItems.length, 2);
+    expect(allItems.every((i) => i.status == StocktakeItemStatus.saved), isTrue);
 
     await db.close();
     await tempDir.delete(recursive: true);

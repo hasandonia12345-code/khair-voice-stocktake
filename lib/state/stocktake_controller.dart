@@ -33,6 +33,7 @@ class StocktakeController extends ChangeNotifier {
   static const _kExchangeRate = 'exchange_rate';
   static const _kAutoSave = 'auto_save_on_next_scan';
   static const _kSoundEnabled = 'sound_enabled';
+  static const _kBackgroundVoiceUpload = 'background_voice_upload';
 
   final StocktakeDb db;
   final GeminiVoiceService geminiService;
@@ -51,6 +52,8 @@ class StocktakeController extends ChangeNotifier {
         localParser = localParser ?? LocalArabicParser(),
         exporter = exporter ?? KhairExporter(),
         beepService = beepService ?? BeepService();
+
+  bool _disposed = false;
 
   bool _initialized = false;
   bool get initialized => _initialized;
@@ -73,6 +76,9 @@ class StocktakeController extends ChangeNotifier {
   bool _soundEnabled = true;
   bool get soundEnabled => _soundEnabled;
 
+  bool _backgroundVoiceUpload = true;
+  bool get backgroundVoiceUpload => _backgroundVoiceUpload;
+
   List<ZoneSummary> _zoneSummaries = const [];
   List<ZoneSummary> get zoneSummaries => _zoneSummaries;
 
@@ -83,6 +89,12 @@ class StocktakeController extends ChangeNotifier {
       .where((i) => i.status == StocktakeItemStatus.pendingAudio)
       .length;
 
+  int get parsedReadyCount => _queueItems
+      .where((i) => i.status == StocktakeItemStatus.parsed)
+      .length;
+
+  int get totalReviewQueueCount => _queueItems.length;
+
   bool _isProcessingQueue = false;
   bool get isProcessingQueue => _isProcessingQueue;
 
@@ -91,6 +103,31 @@ class StocktakeController extends ChangeNotifier {
 
   int _queueTotalCount = 0;
   int get queueTotalCount => _queueTotalCount;
+
+  // Non-blocking background voice processing queue
+  final List<String> _backgroundQueueIds = [];
+  String? _activeBackgroundItemId;
+  Future<void>? _backgroundWorkerFuture;
+  String? _lastBackgroundError;
+
+  bool get isBackgroundUploading =>
+      _activeBackgroundItemId != null || _backgroundQueueIds.isNotEmpty;
+
+  int get backgroundInFlightCount =>
+      _backgroundQueueIds.length + (_activeBackgroundItemId != null ? 1 : 0);
+
+  String? get lastBackgroundError => _lastBackgroundError;
+
+  bool isItemUploadingInBackground(String itemId) {
+    return _activeBackgroundItemId == itemId ||
+        _backgroundQueueIds.contains(itemId);
+  }
+
+  void _safeNotify() {
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
 
   Future<void> init({bool loadPreferences = true}) async {
     if (loadPreferences) {
@@ -103,18 +140,19 @@ class StocktakeController extends ChangeNotifier {
       _exchangeRate = prefs.getDouble(_kExchangeRate) ?? 15000;
       _autoSaveOnNextScan = prefs.getBool(_kAutoSave) ?? true;
       _soundEnabled = prefs.getBool(_kSoundEnabled) ?? true;
+      _backgroundVoiceUpload = prefs.getBool(_kBackgroundVoiceUpload) ?? true;
       beepService.soundEnabled = _soundEnabled;
     }
 
     await refreshOverview();
     _initialized = true;
-    notifyListeners();
+    _safeNotify();
   }
 
   Future<void> refreshOverview() async {
     _zoneSummaries = await db.getZoneSummaries();
     _queueItems = await db.getQueueItems();
-    notifyListeners();
+    _safeNotify();
   }
 
   Future<void> updateSettings({
@@ -124,6 +162,7 @@ class StocktakeController extends ChangeNotifier {
     double? exchangeRate,
     bool? autoSaveOnNextScan,
     bool? soundEnabled,
+    bool? backgroundVoiceUpload,
     bool persist = true,
   }) async {
     if (geminiApiKey != null) _geminiApiKey = geminiApiKey.trim();
@@ -147,6 +186,9 @@ class StocktakeController extends ChangeNotifier {
       _soundEnabled = soundEnabled;
       beepService.soundEnabled = soundEnabled;
     }
+    if (backgroundVoiceUpload != null) {
+      _backgroundVoiceUpload = backgroundVoiceUpload;
+    }
 
     if (persist) {
       final prefs = await SharedPreferences.getInstance();
@@ -156,8 +198,9 @@ class StocktakeController extends ChangeNotifier {
       await prefs.setDouble(_kExchangeRate, _exchangeRate);
       await prefs.setBool(_kAutoSave, _autoSaveOnNextScan);
       await prefs.setBool(_kSoundEnabled, _soundEnabled);
+      await prefs.setBool(_kBackgroundVoiceUpload, _backgroundVoiceUpload);
     }
-    notifyListeners();
+    _safeNotify();
   }
 
   // Zones
@@ -213,6 +256,29 @@ class StocktakeController extends ChangeNotifier {
     return updated;
   }
 
+  Future<int> saveAllReadyParsedItems() async {
+    final ready = _queueItems
+        .where(
+          (i) =>
+              i.status == StocktakeItemStatus.parsed &&
+              i.isCompleteForAutoSave,
+        )
+        .toList();
+    int savedCount = 0;
+    for (final item in ready) {
+      final updated = item.copyWith(
+        status: StocktakeItemStatus.saved,
+        updatedAt: DateTime.now().toUtc(),
+      );
+      await db.upsertItem(updated);
+      savedCount++;
+    }
+    if (savedCount > 0) {
+      await refreshOverview();
+    }
+    return savedCount;
+  }
+
   Future<StocktakeItem> incrementItemQuantity(
     StocktakeItem item,
     double delta,
@@ -227,6 +293,7 @@ class StocktakeController extends ChangeNotifier {
   }
 
   Future<void> deleteItem(String itemId) async {
+    _backgroundQueueIds.remove(itemId);
     await db.deleteItem(itemId);
     await refreshOverview();
   }
@@ -254,7 +321,100 @@ class StocktakeController extends ChangeNotifier {
     return item;
   }
 
-  /// Processes a single audio recording via Gemini Flash API.
+  /// Fire-and-forget: saves audio immediately to SQLite and triggers non-blocking
+  /// background Gemini transcription so the user can scan the next item right away.
+  Future<StocktakeItem> enqueueAndProcessInBackground({
+    required String zoneId,
+    required String barcode,
+    required String audioPath,
+    String? existingItemId,
+  }) async {
+    final queued = await enqueuePendingAudio(
+      zoneId: zoneId,
+      barcode: barcode,
+      audioPath: audioPath,
+      existingItemId: existingItemId,
+    );
+
+    if (_geminiApiKey.trim().isNotEmpty) {
+      if (!_backgroundQueueIds.contains(queued.id) &&
+          _activeBackgroundItemId != queued.id) {
+        _backgroundQueueIds.add(queued.id);
+      }
+      _startBackgroundWorker();
+    }
+
+    return queued;
+  }
+
+  void _startBackgroundWorker() {
+    if (_backgroundWorkerFuture != null) {
+      _safeNotify();
+      return;
+    }
+    _backgroundWorkerFuture = _drainBackgroundQueue().whenComplete(() {
+      _backgroundWorkerFuture = null;
+      _activeBackgroundItemId = null;
+      _safeNotify();
+    });
+  }
+
+  Future<void> _drainBackgroundQueue() async {
+    while (_backgroundQueueIds.isNotEmpty && !_disposed) {
+      final itemId = _backgroundQueueIds.removeAt(0);
+      _activeBackgroundItemId = itemId;
+      _safeNotify();
+
+      if (_geminiApiKey.trim().isEmpty) {
+        _activeBackgroundItemId = null;
+        _backgroundQueueIds.clear();
+        break;
+      }
+
+      final current = await db.getItemById(itemId);
+      if (current == null ||
+          current.status != StocktakeItemStatus.pendingAudio ||
+          current.audioPath == null ||
+          current.audioPath!.isEmpty) {
+        continue;
+      }
+
+      try {
+        final parsed = await geminiService.transcribeAndParseAudio(
+          audioPath: current.audioPath!,
+          apiKey: _geminiApiKey,
+          model: _geminiModel,
+          endpoint: _geminiEndpoint,
+        );
+        if (_disposed) break;
+        final latest = await db.getItemById(itemId);
+        if (latest != null && latest.status != StocktakeItemStatus.saved) {
+          await applyParsedResult(
+            latest,
+            parsed,
+            targetStatus: StocktakeItemStatus.parsed,
+          );
+          _lastBackgroundError = null;
+        }
+      } on GeminiVoiceException catch (e) {
+        _lastBackgroundError = e.message;
+      }
+    }
+    _activeBackgroundItemId = null;
+    if (!_disposed) {
+      await refreshOverview();
+    }
+  }
+
+  /// Awaits completion of any in-flight background transcriptions.
+  Future<void> waitForBackgroundTasks() async {
+    final future = _backgroundWorkerFuture;
+    if (future != null) {
+      await future;
+    }
+  }
+
+  /// Processes a single audio recording synchronously via Gemini Flash API.
   /// If API key is missing or network fails, keeps it as `pending_audio` in SQLite.
   Future<StocktakeItem> processAudioOrQueue({
     required String zoneId,
@@ -296,9 +456,11 @@ class StocktakeController extends ChangeNotifier {
       quantity: parsed.quantity ?? item.quantity,
       unit: parsed.unit,
       rawPrice: parsed.price ?? item.rawPrice,
-      priceCurrency: parsed.price != null ? parsed.priceCurrency : item.priceCurrency,
+      priceCurrency:
+          parsed.price != null ? parsed.priceCurrency : item.priceCurrency,
       rawCost: parsed.cost ?? item.rawCost,
-      costCurrency: parsed.cost != null ? parsed.costCurrency : item.costCurrency,
+      costCurrency:
+          parsed.cost != null ? parsed.costCurrency : item.costCurrency,
       category: parsed.category,
       transcript: parsed.transcript,
       confidence: parsed.confidence,
@@ -317,6 +479,8 @@ class StocktakeController extends ChangeNotifier {
       return const QueueProcessReport(total: 0, succeeded: 0, failed: 0);
     }
 
+    await waitForBackgroundTasks();
+
     final pending = await db.getPendingAudioItems();
     if (pending.isEmpty) {
       return const QueueProcessReport(total: 0, succeeded: 0, failed: 0);
@@ -325,7 +489,7 @@ class StocktakeController extends ChangeNotifier {
     _isProcessingQueue = true;
     _queueTotalCount = pending.length;
     _queueProcessedCount = 0;
-    notifyListeners();
+    _safeNotify();
 
     int succeeded = 0;
     int failed = 0;
@@ -333,6 +497,7 @@ class StocktakeController extends ChangeNotifier {
 
     try {
       for (final item in pending) {
+        if (_disposed) break;
         final audioPath = item.audioPath;
         if (audioPath == null || audioPath.isEmpty) {
           failed++;
@@ -357,11 +522,13 @@ class StocktakeController extends ChangeNotifier {
           }
         }
         _queueProcessedCount++;
-        notifyListeners();
+        _safeNotify();
       }
     } finally {
       _isProcessingQueue = false;
-      await refreshOverview();
+      if (!_disposed) {
+        await refreshOverview();
+      }
     }
 
     return QueueProcessReport(
@@ -392,12 +559,15 @@ class StocktakeController extends ChangeNotifier {
   }
 
   Future<void> clearAllStocktakeData() async {
+    _backgroundQueueIds.clear();
     await db.clearAllData();
     await refreshOverview();
   }
 
   @override
   void dispose() {
+    _disposed = true;
+    _backgroundQueueIds.clear();
     beepService.dispose();
     super.dispose();
   }

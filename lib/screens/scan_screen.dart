@@ -74,11 +74,19 @@ class _ScanScreenState extends State<ScanScreen> {
   @override
   void initState() {
     super.initState();
+    widget.controller.addListener(_onControllerUpdated);
     _loadZoneItems();
+  }
+
+  void _onControllerUpdated() {
+    if (mounted) {
+      _loadZoneItems();
+    }
   }
 
   @override
   void dispose() {
+    widget.controller.removeListener(_onControllerUpdated);
     _recordTimer?.cancel();
     _ampSub?.cancel();
     _recorder.dispose();
@@ -420,6 +428,34 @@ class _ScanScreenState extends State<ScanScreen> {
 
     if (audioPath == null || _activeItem == null) return;
 
+    // Fast fire-and-forget mode: send in background and move to next barcode immediately
+    if (widget.controller.backgroundVoiceUpload) {
+      final scannedBarcode = _activeItem!.barcode;
+      final itemId = _activeItem!.id;
+      await widget.controller.enqueueAndProcessInBackground(
+        zoneId: widget.zone.id,
+        barcode: scannedBarcode,
+        audioPath: audioPath,
+        existingItemId: itemId,
+      );
+      await widget.controller.beepService.playSaveSuccessBeep();
+      await _loadZoneItems();
+      if (!mounted) return;
+      setState(() => _activeItem = null);
+      final hasKey = widget.controller.geminiApiKey.trim().isNotEmpty;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          duration: const Duration(milliseconds: 1400),
+          content: Text(
+            hasKey
+                ? 'تم إرسال الصوت بالخلفية ($scannedBarcode) — امسح المادة التالية فوراً'
+                : 'تم حفظ الصوت في الطابور الأوفلاين ($scannedBarcode) — امسح المادة التالية',
+          ),
+        ),
+      );
+      return;
+    }
+
     setState(() => _isProcessingVoice = true);
     final resultItem = await widget.controller.processAudioOrQueue(
       zoneId: widget.zone.id,
@@ -521,12 +557,14 @@ class _ScanScreenState extends State<ScanScreen> {
     return ListenableBuilder(
       listenable: widget.controller,
       builder: (context, _) {
-        final pendingCount = widget.controller.pendingAudioCount;
+        final reviewQueueCount = widget.controller.totalReviewQueueCount;
+        final isUploadingBg = widget.controller.isBackgroundUploading;
+        final parsedCount = widget.controller.parsedReadyCount;
         return Scaffold(
           appBar: AppBar(
             title: Text(widget.zone.name),
             actions: [
-              if (pendingCount > 0)
+              if (reviewQueueCount > 0)
                 TextButton.icon(
                   onPressed: () {
                     Navigator.push(
@@ -537,12 +575,53 @@ class _ScanScreenState extends State<ScanScreen> {
                       ),
                     ).then((_) => _loadZoneItems());
                   },
-                  icon: const Icon(Icons.mic_rounded, color: Colors.amber),
+                  icon: isUploadingBg
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : Icon(
+                          parsedCount > 0
+                              ? Icons.fact_check_rounded
+                              : Icons.mic_rounded,
+                          color: parsedCount > 0
+                              ? Colors.green.shade700
+                              : Colors.amber.shade800,
+                        ),
                   label: Text(
-                    '$pendingCount',
+                    '$reviewQueueCount',
                     style: const TextStyle(fontWeight: FontWeight.bold),
                   ),
                 ),
+              IconButton(
+                tooltip: widget.controller.backgroundVoiceUpload
+                    ? 'الإرسال السريع بالخلفية مفعّل (بدون انتظار)'
+                    : 'الوضع العادي (انتظار الرد قبل المتابعة)',
+                icon: Icon(
+                  widget.controller.backgroundVoiceUpload
+                      ? Icons.rocket_launch_rounded
+                      : Icons.rocket_launch_outlined,
+                  color: widget.controller.backgroundVoiceUpload
+                      ? Colors.teal.shade700
+                      : Colors.grey,
+                ),
+                onPressed: () {
+                  final next = !widget.controller.backgroundVoiceUpload;
+                  widget.controller
+                      .updateSettings(backgroundVoiceUpload: next);
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(
+                      duration: const Duration(seconds: 2),
+                      content: Text(
+                        next
+                            ? 'تم تفعيل الإرسال السريع بالخلفية — سجّل وانتقل للمادة التالية فوراً'
+                            : 'تم إيقاف الإرسال بالخلفية — سينتظر التطبيق رد Gemini قبل المتابعة',
+                      ),
+                    ),
+                  );
+                },
+              ),
               IconButton(
                 tooltip: widget.controller.autoSaveOnNextScan
                     ? 'الحفظ التلقائي مفعّل'
@@ -1089,22 +1168,41 @@ class _ScanScreenState extends State<ScanScreen> {
       itemBuilder: (context, index) {
         final item = _zoneItems[index];
         final isPending = item.status == StocktakeItemStatus.pendingAudio;
+        final isParsed = item.status == StocktakeItemStatus.parsed;
+        final isUploading =
+            widget.controller.isItemUploadingInBackground(item.id);
         return Card(
           elevation: 0.5,
           child: ListTile(
             leading: CircleAvatar(
               backgroundColor: isPending
                   ? const Color(0xFFFFF3CD)
-                  : Colors.green.shade50,
-              child: Icon(
-                isPending ? Icons.mic_none_rounded : Icons.check_rounded,
-                color: isPending
-                    ? const Color(0xFFB45309)
-                    : Colors.green.shade800,
-              ),
+                  : (isParsed ? Colors.blue.shade50 : Colors.green.shade50),
+              child: isUploading
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : Icon(
+                      isPending
+                          ? Icons.mic_none_rounded
+                          : (isParsed
+                              ? Icons.fact_check_outlined
+                              : Icons.check_rounded),
+                      color: isPending
+                          ? const Color(0xFFB45309)
+                          : (isParsed
+                              ? Colors.blue.shade800
+                              : Colors.green.shade800),
+                    ),
             ),
             title: Text(
-              item.name.isEmpty ? 'تسجيل صوتي بانتظار التفريغ' : item.name,
+              item.name.isEmpty
+                  ? (isUploading
+                      ? 'جاري التفريغ بالخلفية...'
+                      : 'تسجيل صوتي بانتظار التفريغ')
+                  : item.name,
               style: const TextStyle(fontWeight: FontWeight.bold),
             ),
             subtitle: Text(

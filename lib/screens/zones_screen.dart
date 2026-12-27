@@ -28,10 +28,25 @@ class ZonesScreen extends StatelessWidget {
       builder: (context, _) {
         final summaries = controller.zoneSummaries;
         final pendingCount = controller.pendingAudioCount;
+        final parsedReadyCount = controller.parsedReadyCount;
+        final isBgUploading = controller.isBackgroundUploading;
+        final totalQueue = controller.totalReviewQueueCount;
         final totalItems =
             summaries.fold<int>(0, (sum, z) => sum + z.itemCount);
         final totalPieces =
             summaries.fold<double>(0, (sum, z) => sum + z.totalPieces);
+
+        final bannerParts = <String>[];
+        if (parsedReadyCount > 0) {
+          bannerParts.add('جاهز للمراجعة والحفظ ($parsedReadyCount)');
+        }
+        if (pendingCount > 0) {
+          bannerParts.add(
+            isBgUploading
+                ? 'جاري التفريغ بالخلفية ($pendingCount)'
+                : 'بانتظار التفريغ ($pendingCount)',
+          );
+        }
 
         return Scaffold(
           appBar: AppBar(
@@ -60,11 +75,13 @@ class ZonesScreen extends StatelessWidget {
           ),
           body: Column(
             children: [
-              if (pendingCount > 0)
+              if (totalQueue > 0)
                 Padding(
                   padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
                   child: Material(
-                    color: const Color(0xFFFFF3CD),
+                    color: parsedReadyCount > 0 && pendingCount == 0
+                        ? Colors.green.shade50
+                        : const Color(0xFFFFF3CD),
                     borderRadius: BorderRadius.circular(14),
                     child: InkWell(
                       borderRadius: BorderRadius.circular(14),
@@ -76,24 +93,41 @@ class ZonesScreen extends StatelessWidget {
                         ),
                         child: Row(
                           children: [
-                            const Icon(
-                              Icons.mic_none_rounded,
-                              color: Color(0xFFB45309),
-                            ),
+                            if (isBgUploading)
+                              const SizedBox(
+                                width: 20,
+                                height: 20,
+                                child:
+                                    CircularProgressIndicator(strokeWidth: 2.2),
+                              )
+                            else
+                              Icon(
+                                parsedReadyCount > 0 && pendingCount == 0
+                                    ? Icons.fact_check_rounded
+                                    : Icons.mic_none_rounded,
+                                color: parsedReadyCount > 0 && pendingCount == 0
+                                    ? Colors.green.shade800
+                                    : const Color(0xFFB45309),
+                              ),
                             const SizedBox(width: 10),
                             Expanded(
                               child: Text(
-                                'تسجيلات بانتظار التفريغ ($pendingCount)',
-                                style: const TextStyle(
+                                bannerParts.join(' • '),
+                                style: TextStyle(
                                   fontWeight: FontWeight.bold,
-                                  color: Color(0xFF92400E),
+                                  color:
+                                      parsedReadyCount > 0 && pendingCount == 0
+                                          ? Colors.green.shade900
+                                          : const Color(0xFF92400E),
                                 ),
                               ),
                             ),
-                            const Icon(
+                            Icon(
                               Icons.arrow_forward_ios_rounded,
                               size: 16,
-                              color: Color(0xFF92400E),
+                              color: parsedReadyCount > 0 && pendingCount == 0
+                                  ? Colors.green.shade900
+                                  : const Color(0xFF92400E),
                             ),
                           ],
                         ),

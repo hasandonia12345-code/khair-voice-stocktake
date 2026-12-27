@@ -1,7 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../models/stocktake_item.dart';
 import '../services/gemini_voice_service.dart';
+import '../services/number_parser.dart';
 import '../state/stocktake_controller.dart';
 
 class AudioQueueScreen extends StatefulWidget {
@@ -16,9 +19,21 @@ class AudioQueueScreen extends StatefulWidget {
 class _AudioQueueScreenState extends State<AudioQueueScreen> {
   String? _playingItemId;
   String? _retranscribingItemId;
+  StreamSubscription<void>? _audioCompleteSub;
+
+  @override
+  void initState() {
+    super.initState();
+    _audioCompleteSub = widget.controller.beepService.onAudioComplete.listen((_) {
+      if (mounted && _playingItemId != null) {
+        setState(() => _playingItemId = null);
+      }
+    });
+  }
 
   @override
   void dispose() {
+    _audioCompleteSub?.cancel();
     widget.controller.beepService.stopRecordedAudio();
     super.dispose();
   }
@@ -29,10 +44,10 @@ class _AudioQueueScreenState extends State<AudioQueueScreen> {
 
     if (_playingItemId == item.id) {
       await widget.controller.beepService.stopRecordedAudio();
-      setState(() => _playingItemId = null);
+      if (mounted) setState(() => _playingItemId = null);
     } else {
       await widget.controller.beepService.playRecordedAudio(path);
-      setState(() => _playingItemId = item.id);
+      if (mounted) setState(() => _playingItemId = item.id);
     }
   }
 
@@ -165,226 +180,29 @@ class _AudioQueueScreenState extends State<AudioQueueScreen> {
       ),
     );
     if (ok == true) {
+      if (_playingItemId == item.id) {
+        await widget.controller.beepService.stopRecordedAudio();
+        if (mounted) setState(() => _playingItemId = null);
+      }
       await widget.controller.deleteItem(item.id);
     }
   }
 
   Future<void> _editAndSaveItem(StocktakeItem item) async {
-    final nameCtrl = TextEditingController(text: item.name);
-    final qtyCtrl = TextEditingController(text: _fmtNum(item.quantity));
-    final priceCtrl = TextEditingController(
-      text: item.rawPrice == null ? '' : _fmtNum(item.rawPrice!),
-    );
-    final costCtrl = TextEditingController(
-      text: item.rawCost == null ? '' : _fmtNum(item.rawCost!),
-    );
-    final categoryCtrl = TextEditingController(text: item.category);
-    String priceCurrency = item.priceCurrency;
-    String costCurrency = item.costCurrency;
-    String unit = item.unit;
-
-    final saved = await showModalBottomSheet<bool>(
+    final updated = await showModalBottomSheet<StocktakeItem>(
       context: context,
       isScrollControlled: true,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
       ),
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setSheetState) => Padding(
-          padding: EdgeInsets.fromLTRB(
-            20,
-            18,
-            20,
-            MediaQuery.of(ctx).viewInsets.bottom + 20,
-          ),
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        'مراجعة وحفظ المادة (${item.barcode})',
-                        style: const TextStyle(
-                          fontSize: 17,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                    ),
-                    if (item.audioPath != null && item.audioPath!.isNotEmpty)
-                      IconButton(
-                        tooltip: 'الاستماع للتسجيل',
-                        icon: Icon(
-                          _playingItemId == item.id
-                              ? Icons.stop_circle_rounded
-                              : Icons.play_circle_fill_rounded,
-                          color: Theme.of(ctx).colorScheme.primary,
-                        ),
-                        onPressed: () async {
-                          await _togglePlay(item);
-                          if (ctx.mounted) {
-                            setSheetState(() {});
-                          }
-                        },
-                      ),
-                  ],
-                ),
-                if (item.transcript != null && item.transcript!.isNotEmpty) ...[
-                  const SizedBox(height: 8),
-                  Container(
-                    padding: const EdgeInsets.all(10),
-                    decoration: BoxDecoration(
-                      color: Colors.grey.shade100,
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: Text('النص المفرّغ: ${item.transcript}'),
-                  ),
-                ],
-                const SizedBox(height: 12),
-                TextField(
-                  controller: nameCtrl,
-                  decoration: const InputDecoration(
-                    labelText: 'اسم المادة (مع الوزن/الحجم)',
-                    border: OutlineInputBorder(),
-                  ),
-                ),
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        controller: qtyCtrl,
-                        keyboardType: const TextInputType.numberWithOptions(
-                          decimal: true,
-                        ),
-                        decoration: const InputDecoration(
-                          labelText: 'الكمية',
-                          border: OutlineInputBorder(),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    SegmentedButton<String>(
-                      segments: const [
-                        ButtonSegment(value: 'piece', label: Text('قطعة')),
-                        ButtonSegment(value: 'kg', label: Text('كيلو')),
-                      ],
-                      selected: {unit},
-                      onSelectionChanged: (s) =>
-                          setSheetState(() => unit = s.first),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        controller: priceCtrl,
-                        keyboardType: const TextInputType.numberWithOptions(
-                          decimal: true,
-                        ),
-                        decoration: const InputDecoration(
-                          labelText: 'سعر المبيع',
-                          border: OutlineInputBorder(),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    SegmentedButton<String>(
-                      segments: const [
-                        ButtonSegment(value: 'syp', label: Text('ل.س')),
-                        ButtonSegment(value: 'usd', label: Text('\$')),
-                      ],
-                      selected: {priceCurrency},
-                      onSelectionChanged: (s) =>
-                          setSheetState(() => priceCurrency = s.first),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        controller: costCtrl,
-                        keyboardType: const TextInputType.numberWithOptions(
-                          decimal: true,
-                        ),
-                        decoration: const InputDecoration(
-                          labelText: 'سعر التكلفة (اختياري)',
-                          border: OutlineInputBorder(),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    SegmentedButton<String>(
-                      segments: const [
-                        ButtonSegment(value: 'syp', label: Text('ل.س')),
-                        ButtonSegment(value: 'usd', label: Text('\$')),
-                      ],
-                      selected: {costCurrency},
-                      onSelectionChanged: (s) =>
-                          setSheetState(() => costCurrency = s.first),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: categoryCtrl,
-                  decoration: const InputDecoration(
-                    labelText: 'التصنيف',
-                    border: OutlineInputBorder(),
-                  ),
-                ),
-                const SizedBox(height: 14),
-                FilledButton.icon(
-                  style: FilledButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(vertical: 14),
-                  ),
-                  onPressed: () {
-                    if (nameCtrl.text.trim().isEmpty ||
-                        (double.tryParse(priceCtrl.text.trim()) ?? 0) <= 0) {
-                      ScaffoldMessenger.of(ctx).showSnackBar(
-                        const SnackBar(
-                          content: Text(
-                            'يرجى إدخال اسم المادة وسعر المبيع قبل الحفظ.',
-                          ),
-                        ),
-                      );
-                      return;
-                    }
-                    Navigator.pop(ctx, true);
-                  },
-                  icon: const Icon(Icons.check_circle_rounded),
-                  label: const Text('تأكيد وإضافة المادة'),
-                ),
-              ],
-            ),
-          ),
-        ),
+      builder: (_) => _EditQueueItemSheet(
+        item: item,
+        isPlaying: _playingItemId == item.id,
+        onTogglePlay: () => _togglePlay(item),
       ),
     );
 
-    if (saved == true) {
-      final parsedPrice = double.tryParse(priceCtrl.text.trim());
-      final parsedCost = double.tryParse(costCtrl.text.trim());
-      final updated = item.copyWith(
-        name: nameCtrl.text.trim(),
-        quantity: double.tryParse(qtyCtrl.text.trim()) ?? item.quantity,
-        unit: unit,
-        rawPrice: parsedPrice,
-        clearRawPrice: parsedPrice == null,
-        priceCurrency: priceCurrency,
-        rawCost: parsedCost,
-        clearRawCost: parsedCost == null,
-        costCurrency: costCurrency,
-        category: categoryCtrl.text.trim().isEmpty
-            ? 'عام'
-            : categoryCtrl.text.trim(),
-      );
+    if (updated != null) {
       await widget.controller.saveItem(updated);
       await widget.controller.beepService.playSaveSuccessBeep();
     }
@@ -429,7 +247,6 @@ class _AudioQueueScreenState extends State<AudioQueueScreen> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    // Summary chips
                     Row(
                       children: [
                         Expanded(
@@ -677,7 +494,8 @@ class _AudioQueueScreenState extends State<AudioQueueScreen> {
                                           ),
                                         if (profit != null)
                                           _InfoPill(
-                                            text: 'الربح: ${_fmtNum(profit)} ل.س',
+                                            text:
+                                                'الربح: ${_fmtNum(profit)} ل.س',
                                             highlightSuccess: profit >= 0,
                                           ),
                                       ],
@@ -747,6 +565,264 @@ class _AudioQueueScreenState extends State<AudioQueueScreen> {
   static String _fmtNum(double v) {
     if (v == v.roundToDouble()) return v.round().toString();
     return v.toStringAsFixed(2);
+  }
+}
+
+class _EditQueueItemSheet extends StatefulWidget {
+  final StocktakeItem item;
+  final bool isPlaying;
+  final Future<void> Function() onTogglePlay;
+
+  const _EditQueueItemSheet({
+    required this.item,
+    required this.isPlaying,
+    required this.onTogglePlay,
+  });
+
+  @override
+  State<_EditQueueItemSheet> createState() => _EditQueueItemSheetState();
+}
+
+class _EditQueueItemSheetState extends State<_EditQueueItemSheet> {
+  late final TextEditingController _nameCtrl;
+  late final TextEditingController _qtyCtrl;
+  late final TextEditingController _priceCtrl;
+  late final TextEditingController _costCtrl;
+  late final TextEditingController _categoryCtrl;
+  late String _priceCurrency;
+  late String _costCurrency;
+  late String _unit;
+  late bool _playing;
+
+  @override
+  void initState() {
+    super.initState();
+    final item = widget.item;
+    _nameCtrl = TextEditingController(text: item.name);
+    _qtyCtrl = TextEditingController(text: _fmtNum(item.quantity));
+    _priceCtrl = TextEditingController(
+      text: item.rawPrice == null ? '' : _fmtNum(item.rawPrice!),
+    );
+    _costCtrl = TextEditingController(
+      text: item.rawCost == null ? '' : _fmtNum(item.rawCost!),
+    );
+    _categoryCtrl = TextEditingController(text: item.category);
+    _priceCurrency = item.priceCurrency;
+    _costCurrency = item.costCurrency;
+    _unit = item.unit;
+    _playing = widget.isPlaying;
+  }
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    _qtyCtrl.dispose();
+    _priceCtrl.dispose();
+    _costCtrl.dispose();
+    _categoryCtrl.dispose();
+    super.dispose();
+  }
+
+  static String _fmtNum(double v) {
+    if (v == v.roundToDouble()) return v.round().toString();
+    return v.toStringAsFixed(2);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final item = widget.item;
+    return Padding(
+      padding: EdgeInsets.fromLTRB(
+        20,
+        18,
+        20,
+        MediaQuery.of(context).viewInsets.bottom + 20,
+      ),
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'مراجعة وحفظ المادة (${item.barcode})',
+                    style: const TextStyle(
+                      fontSize: 17,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                ),
+                if (item.audioPath != null && item.audioPath!.isNotEmpty)
+                  IconButton(
+                    tooltip: 'الاستماع للتسجيل',
+                    icon: Icon(
+                      _playing
+                          ? Icons.stop_circle_rounded
+                          : Icons.play_circle_fill_rounded,
+                      color: Theme.of(context).colorScheme.primary,
+                    ),
+                    onPressed: () async {
+                      await widget.onTogglePlay();
+                      if (mounted) {
+                        setState(() => _playing = !_playing);
+                      }
+                    },
+                  ),
+              ],
+            ),
+            if (item.transcript != null && item.transcript!.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: Colors.grey.shade100,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Text('النص المفرّغ: ${item.transcript}'),
+              ),
+            ],
+            const SizedBox(height: 12),
+            TextField(
+              controller: _nameCtrl,
+              decoration: const InputDecoration(
+                labelText: 'اسم المادة (مع الوزن/الحجم)',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _qtyCtrl,
+                    keyboardType: const TextInputType.numberWithOptions(
+                      decimal: true,
+                    ),
+                    decoration: const InputDecoration(
+                      labelText: 'الكمية',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                SegmentedButton<String>(
+                  segments: const [
+                    ButtonSegment(value: 'piece', label: Text('قطعة')),
+                    ButtonSegment(value: 'kg', label: Text('كيلو')),
+                  ],
+                  selected: {_unit},
+                  onSelectionChanged: (s) => setState(() => _unit = s.first),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _priceCtrl,
+                    keyboardType: const TextInputType.numberWithOptions(
+                      decimal: true,
+                    ),
+                    decoration: const InputDecoration(
+                      labelText: 'سعر المبيع',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                SegmentedButton<String>(
+                  segments: const [
+                    ButtonSegment(value: 'syp', label: Text('ل.س')),
+                    ButtonSegment(value: 'usd', label: Text('\$')),
+                  ],
+                  selected: {_priceCurrency},
+                  onSelectionChanged: (s) =>
+                      setState(() => _priceCurrency = s.first),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _costCtrl,
+                    keyboardType: const TextInputType.numberWithOptions(
+                      decimal: true,
+                    ),
+                    decoration: const InputDecoration(
+                      labelText: 'سعر التكلفة (اختياري)',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                SegmentedButton<String>(
+                  segments: const [
+                    ButtonSegment(value: 'syp', label: Text('ل.س')),
+                    ButtonSegment(value: 'usd', label: Text('\$')),
+                  ],
+                  selected: {_costCurrency},
+                  onSelectionChanged: (s) =>
+                      setState(() => _costCurrency = s.first),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _categoryCtrl,
+              decoration: const InputDecoration(
+                labelText: 'التصنيف',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 14),
+            FilledButton.icon(
+              style: FilledButton.styleFrom(
+                padding: const EdgeInsets.symmetric(vertical: 14),
+              ),
+              onPressed: () {
+                final parsedPrice = parseLocalizedDouble(_priceCtrl.text);
+                if (_nameCtrl.text.trim().isEmpty ||
+                    parsedPrice == null ||
+                    parsedPrice <= 0) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      content: Text(
+                        'يرجى إدخال اسم المادة وسعر مبيع صالح قبل الحفظ.',
+                      ),
+                    ),
+                  );
+                  return;
+                }
+                final parsedQty =
+                    parseLocalizedDouble(_qtyCtrl.text) ?? item.quantity;
+                final parsedCost = parseLocalizedDouble(_costCtrl.text);
+                final updated = item.copyWith(
+                  name: _nameCtrl.text.trim(),
+                  quantity: parsedQty <= 0 ? 1 : parsedQty,
+                  unit: _unit,
+                  rawPrice: parsedPrice,
+                  priceCurrency: _priceCurrency,
+                  rawCost: parsedCost,
+                  clearRawCost: parsedCost == null,
+                  costCurrency: _costCurrency,
+                  category: _categoryCtrl.text.trim().isEmpty
+                      ? 'عام'
+                      : _categoryCtrl.text.trim(),
+                );
+                Navigator.pop(context, updated);
+              },
+              icon: const Icon(Icons.check_circle_rounded),
+              label: const Text('تأكيد وإضافة المادة'),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }
 

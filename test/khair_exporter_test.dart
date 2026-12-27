@@ -130,5 +130,88 @@ void main() {
       expect(merged['barcode'], '621004501');
       expect(merged['quantity'], 34);
     });
+
+    test('savedOnly excludes pending_audio, unreviewed parsed, and zero-price items', () {
+      final now = DateTime.utc(2026, 12, 27, 10, 0, 0);
+      final savedValid = StocktakeItem(
+        id: 'ok1',
+        zoneId: 'z1',
+        barcode: '1001',
+        name: 'سكر',
+        quantity: 5,
+        rawPrice: 12000,
+        status: StocktakeItemStatus.saved,
+        createdAt: now,
+        updatedAt: now,
+      );
+      final unreviewedParsed = StocktakeItem(
+        id: 'p_unrev',
+        zoneId: 'z1',
+        barcode: '1002',
+        name: 'رز',
+        quantity: 4,
+        rawPrice: 18000,
+        status: StocktakeItemStatus.parsed,
+        createdAt: now,
+        updatedAt: now,
+      );
+      final zeroPrice = StocktakeItem(
+        id: 'z_price',
+        zoneId: 'z1',
+        barcode: '1003',
+        name: 'ملح',
+        quantity: 2,
+        rawPrice: 0,
+        status: StocktakeItemStatus.saved,
+        createdAt: now,
+        updatedAt: now,
+      );
+
+      final exported = exporter.buildExportMap(
+        items: [savedValid, unreviewedParsed, zeroPrice],
+        exchangeRate: exchangeRate,
+      );
+      final products = exported['products'] as List<dynamic>;
+      expect(products.length, 1);
+      expect((products.first as Map)['barcode'], '1001');
+    });
+
+    test('Merging duplicate barcodes preserves non-null cost if latest has null cost', () {
+      final t1 = DateTime.utc(2026, 12, 27, 8, 0, 0);
+      final t2 = DateTime.utc(2026, 12, 27, 9, 0, 0);
+      final olderWithCost = StocktakeItem(
+        id: 'i1',
+        zoneId: 'z1',
+        barcode: '9999',
+        name: 'قهوة',
+        quantity: 5,
+        rawPrice: 50000,
+        rawCost: 42000,
+        costCurrency: 'syp',
+        status: StocktakeItemStatus.saved,
+        createdAt: t1,
+        updatedAt: t1,
+      );
+      final newerNoCost = StocktakeItem(
+        id: 'i2',
+        zoneId: 'z2',
+        barcode: '9999',
+        name: 'قهوة',
+        quantity: 3,
+        rawPrice: 50000,
+        rawCost: null,
+        status: StocktakeItemStatus.saved,
+        createdAt: t2,
+        updatedAt: t2,
+      );
+
+      final exported = exporter.buildExportMap(
+        items: [olderWithCost, newerNoCost],
+        exchangeRate: exchangeRate,
+      );
+      final merged = (exported['products'] as List).first as Map<String, dynamic>;
+      expect(merged['quantity'], 8);
+      expect(merged['costPrice'], 42000);
+    });
   });
 }

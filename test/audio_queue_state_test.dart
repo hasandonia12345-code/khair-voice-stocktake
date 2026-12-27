@@ -200,4 +200,107 @@ void main() {
     await db.close();
     await tempDir.delete(recursive: true);
   });
+
+  test(
+      'Re-recording preserves existing data, retranscribe wipes stale wrong cost, delete removes audio file',
+      () async {
+    final tempDir = await Directory.systemTemp.createTemp('khair_hardening_test');
+    final audio1 = File('${tempDir.path}/a1.m4a');
+    final audio2 = File('${tempDir.path}/a2.m4a');
+    await audio1.writeAsBytes([1, 2, 3]);
+    await audio2.writeAsBytes([4, 5, 6]);
+
+    final db = StocktakeDb(
+      databaseFactory: databaseFactoryFfi,
+      customDbPath: inMemoryDatabasePath,
+    );
+
+    final mockClient = MockClient((request) async {
+      return http.Response(
+        jsonEncode({
+          'candidates': [
+            {
+              'content': {
+                'parts': [
+                  {
+                    'text': jsonEncode({
+                      'transcript': 'شاي مبيع 18 ألف',
+                      'name': 'شاي',
+                      'quantity': 5,
+                      'unit': 'piece',
+                      'price': 18000,
+                      'priceCurrency': 'syp',
+                      'cost': null,
+                      'costCurrency': 'syp',
+                      'category': 'مشروبات',
+                      'confidence': 0.95,
+                      'missingFields': ['cost'],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        200,
+        headers: {'content-type': 'application/json; charset=utf-8'},
+      );
+    });
+
+    final controller = StocktakeController(
+      db: db,
+      geminiService: GeminiVoiceService(
+        client: mockClient,
+        initialRetryDelay: Duration.zero,
+      ),
+    );
+    await controller.init(loadPreferences: false);
+    await controller.updateSettings(
+      geminiApiKey: 'test-key',
+      persist: false,
+    );
+
+    final zone = await controller.createZone('المشروبات');
+    final now = DateTime.now().toUtc();
+    final original = await controller.saveItem(
+      StocktakeItem(
+        id: 'item_keep',
+        zoneId: zone.id,
+        barcode: '55555',
+        name: 'شاي قديم',
+        quantity: 3,
+        rawPrice: 15000,
+        rawCost: 99999,
+        audioPath: audio1.path,
+        createdAt: now,
+        updatedAt: now,
+      ),
+    );
+
+    // 1. Re-recording with existingItemId preserves prior fields & deletes old audio1
+    final reQueued = await controller.enqueuePendingAudio(
+      zoneId: zone.id,
+      barcode: original.barcode,
+      audioPath: audio2.path,
+      existingItemId: original.id,
+    );
+    expect(reQueued.name, 'شاي قديم');
+    expect(reQueued.rawPrice, 15000);
+    expect(reQueued.rawCost, 99999);
+    expect(await audio1.exists(), isFalse);
+    expect(await audio2.exists(), isTrue);
+
+    // 2. Retranscribing overwrites stale wrong cost (99999 -> null)
+    final reParsed = await controller.retranscribeSingleItem(reQueued);
+    expect(reParsed.name, 'شاي');
+    expect(reParsed.rawPrice, 18000);
+    expect(reParsed.rawCost, isNull);
+
+    // 3. Deleting item also removes audio2 from disk
+    await controller.deleteItem(reParsed.id);
+    expect(await audio2.exists(), isFalse);
+
+    await db.close();
+    await tempDir.delete(recursive: true);
+  });
 }

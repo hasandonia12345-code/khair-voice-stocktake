@@ -7,20 +7,44 @@ import 'package:share_plus/share_plus.dart';
 
 import '../models/stocktake_item.dart';
 
+class KhairExportResult {
+  final File file;
+  final int productCount;
+
+  const KhairExportResult({
+    required this.file,
+    required this.productCount,
+  });
+}
+
 class KhairExporter {
   static const int schemaVersion = 4;
   static const String appId = 'khair-al-sham';
+
+  List<StocktakeItem> filterExportable(
+    List<StocktakeItem> items, {
+    bool savedOnly = true,
+  }) {
+    return items.where((item) {
+      if (savedOnly && item.status != StocktakeItemStatus.saved) {
+        return false;
+      }
+      return item.name.trim().isNotEmpty &&
+          item.rawPrice != null &&
+          item.rawPrice! > 0 &&
+          item.quantity > 0;
+    }).toList();
+  }
 
   Map<String, dynamic> buildExportMap({
     required List<StocktakeItem> items,
     required double exchangeRate,
     bool mergeDuplicateBarcodes = true,
+    bool savedOnly = true,
     DateTime? exportedAt,
   }) {
     final now = (exportedAt ?? DateTime.now()).toUtc();
-    final exportable = items
-        .where((item) => item.name.trim().isNotEmpty && item.rawPrice != null)
-        .toList();
+    final exportable = filterExportable(items, savedOnly: savedOnly);
 
     final List<StocktakeItem> normalizedItems;
     if (mergeDuplicateBarcodes) {
@@ -34,11 +58,19 @@ class KhairExporter {
           final latest = item.updatedAt.isAfter(existing.updatedAt)
               ? item
               : existing;
+          final other = identical(latest, item) ? existing : item;
           final earliestCreated = item.createdAt.isBefore(existing.createdAt)
               ? item.createdAt
               : existing.createdAt;
+          final preservedCost = latest.rawCost ?? other.rawCost;
+          final preservedCostCurrency = latest.rawCost != null
+              ? latest.costCurrency
+              : other.costCurrency;
+
           mergedByBarcode[key] = latest.copyWith(
             quantity: existing.quantity + item.quantity,
+            rawCost: preservedCost,
+            costCurrency: preservedCostCurrency,
             createdAt: earliestCreated,
             updatedAt: latest.updatedAt,
           );
@@ -96,12 +128,14 @@ class KhairExporter {
     required List<StocktakeItem> items,
     required double exchangeRate,
     bool mergeDuplicateBarcodes = true,
+    bool savedOnly = true,
     DateTime? exportedAt,
   }) {
     final map = buildExportMap(
       items: items,
       exchangeRate: exchangeRate,
       mergeDuplicateBarcodes: mergeDuplicateBarcodes,
+      savedOnly: savedOnly,
       exportedAt: exportedAt,
     );
     return const JsonEncoder.withIndent('  ').convert(map);
@@ -115,16 +149,17 @@ class KhairExporter {
     if (zoneSuffix != null && zoneSuffix.trim().isNotEmpty) {
       final safe = zoneSuffix
           .trim()
-          .replaceAll(RegExp(r'[^\w؀-ۿ\-]+'), '_');
+          .replaceAll(RegExp(r'[^\w\u0600-\u06FF\-]+'), '_');
       return 'khair-al-sham-stocktake-$y-$m-$day-$safe.json';
     }
     return 'khair-al-sham-stocktake-$y-$m-$day.json';
   }
 
-  Future<File> saveExportFile({
+  Future<KhairExportResult> saveExportFileWithCount({
     required List<StocktakeItem> items,
     required double exchangeRate,
     bool mergeDuplicateBarcodes = true,
+    bool savedOnly = true,
     String? zoneSuffix,
   }) async {
     final dir = await getApplicationDocumentsDirectory();
@@ -133,38 +168,78 @@ class KhairExporter {
       await exportsDir.create(recursive: true);
     }
 
-    final fileName = buildFileName(zoneSuffix: zoneSuffix);
-    final file = File(p.join(exportsDir.path, fileName));
-    final jsonText = buildExportJson(
+    final exportMap = buildExportMap(
       items: items,
       exchangeRate: exchangeRate,
       mergeDuplicateBarcodes: mergeDuplicateBarcodes,
+      savedOnly: savedOnly,
     );
+    final products = exportMap['products'] as List<dynamic>;
+    final fileName = buildFileName(zoneSuffix: zoneSuffix);
+    final file = File(p.join(exportsDir.path, fileName));
+    final jsonText = const JsonEncoder.withIndent('  ').convert(exportMap);
     await file.writeAsString(jsonText, encoding: utf8);
-    return file;
+    return KhairExportResult(file: file, productCount: products.length);
+  }
+
+  Future<File> saveExportFile({
+    required List<StocktakeItem> items,
+    required double exchangeRate,
+    bool mergeDuplicateBarcodes = true,
+    bool savedOnly = true,
+    String? zoneSuffix,
+  }) async {
+    final result = await saveExportFileWithCount(
+      items: items,
+      exchangeRate: exchangeRate,
+      mergeDuplicateBarcodes: mergeDuplicateBarcodes,
+      savedOnly: savedOnly,
+      zoneSuffix: zoneSuffix,
+    );
+    return result.file;
+  }
+
+  Future<KhairExportResult> exportAndShareWithCount({
+    required List<StocktakeItem> items,
+    required double exchangeRate,
+    bool mergeDuplicateBarcodes = true,
+    bool savedOnly = true,
+    String? zoneSuffix,
+  }) async {
+    final result = await saveExportFileWithCount(
+      items: items,
+      exchangeRate: exchangeRate,
+      mergeDuplicateBarcodes: mergeDuplicateBarcodes,
+      savedOnly: savedOnly,
+      zoneSuffix: zoneSuffix,
+    );
+
+    await SharePlus.instance.share(
+      ShareParams(
+        files: [XFile(result.file.path, mimeType: 'application/json')],
+        subject: 'ملف جرد خير الشام',
+        text:
+            'ملف الجرد المتوافق مع تطبيق خير الشام (schemaVersion: 4) — ${result.productCount} مادة',
+      ),
+    );
+    return result;
   }
 
   Future<File> exportAndShare({
     required List<StocktakeItem> items,
     required double exchangeRate,
     bool mergeDuplicateBarcodes = true,
+    bool savedOnly = true,
     String? zoneSuffix,
   }) async {
-    final file = await saveExportFile(
+    final res = await exportAndShareWithCount(
       items: items,
       exchangeRate: exchangeRate,
       mergeDuplicateBarcodes: mergeDuplicateBarcodes,
+      savedOnly: savedOnly,
       zoneSuffix: zoneSuffix,
     );
-
-    await SharePlus.instance.share(
-      ShareParams(
-        files: [XFile(file.path, mimeType: 'application/json')],
-        subject: 'ملف جرد خير الشام',
-        text: 'ملف الجرد المتوافق مع تطبيق خير الشام (schemaVersion: 4)',
-      ),
-    );
-    return file;
+    return res.file;
   }
 
   num _cleanNumber(double value) {

@@ -105,19 +105,45 @@ class LocalArabicParser {
     'مئتين': 200,
     'مائتين': 200,
     'تلت مية': 300,
+    'تلتمية': 300,
+    'تلات مية': 300,
+    'تلاتمية': 300,
+    'ثلاث مئة': 300,
     'ثلاثمئة': 300,
+    'ثلاثمائة': 300,
     'اربع مية': 400,
+    'اربعمية': 400,
+    'اربع مئة': 400,
     'اربعمئة': 400,
+    'اربعمائة': 400,
     'خمس مية': 500,
+    'خمسمية': 500,
+    'خمس مئة': 500,
     'خمسمئة': 500,
-    'ستمئة': 600,
+    'خمسمائة': 500,
     'ست مية': 600,
-    'سبعمئة': 700,
+    'ستمية': 600,
+    'ست مئة': 600,
+    'ستمئة': 600,
+    'ستمائة': 600,
     'سبع مية': 700,
+    'سبعمية': 700,
+    'سبع مئة': 700,
+    'سبعمئة': 700,
+    'سبعمائة': 700,
     'تمن مية': 800,
+    'تمنمية': 800,
+    'تمان مية': 800,
+    'تمانمية': 800,
+    'ثمان مئة': 800,
     'ثمانمئة': 800,
-    'تسعمئة': 900,
+    'ثمانمائة': 800,
     'تسع مية': 900,
+    'تسعمية': 900,
+    'تسع مئة': 900,
+    'تسعمئة': 900,
+    'تسعمائة': 900,
+  
   };
 
   ParsedVoiceResult parse(String input) {
@@ -326,7 +352,7 @@ class LocalArabicParser {
     final p = phrase.trim();
     if (p.isEmpty) return null;
 
-    // Handle "دولارين ونص" / "دولارين" / "دولار ونص" / "نص دولار"
+    // Handle "دولارين ونص" / "دولارين وربع" / "دولارين" / "دولار ونص" / "دولار وربع" / "نص دولار"
     final dualDollar = RegExp(
       r'^دولارين(?:\s+و\s*(?:نص|نصف|ربع|ثلاث ارباع|تلت ارباع))?',
     ).firstMatch(p);
@@ -355,9 +381,9 @@ class LocalArabicParser {
       return _ParsedMoney(0.25, 'usd', quarterDollar.end);
     }
 
-    // Handle "الفين ونص" / "الفين و500" / "الفين" / "الف ونص" / "الف"
+    // Handle "الفين ونص" / "الفين و500" / "الفين وخمسمية" / "الفين" / "الف ونص" / "الف"
     final twoThousand = RegExp(
-      r'^الفين(?:\s+و\s*(?:(نص|نصف|ربع)|(\d+)))?(?:\s*(?:ليرة|ل\.س|سوري))?',
+      r'^الفين(?:\s+و\s*(?:(نص|نصف|ربع)|(\d+)|(مئة|مائة|مية|ميتين|مئتين|مائتين|تلت\s*مية|تلتمية|تلات\s*مية|تلاتمية|ثلاثمئة|اربع\s*مية|اربعمية|اربعمئة|خمس\s*مية|خمسمية|خمسمئة|ست\s*مية|ستمية|ستمئة|سبع\s*مية|سبعمية|سبعمئة|تمن\s*مية|تمنمية|ثمانمئة|تسع\s*مية|تسعمية|تسعمئة)))?(?:\s*(?:ليرة|ليرات|ل\.س|سوري|سورية))?',
     ).firstMatch(p);
     if (twoThousand != null) {
       double val = 2000;
@@ -365,12 +391,15 @@ class LocalArabicParser {
         val += _extractTrailingFraction(twoThousand.group(1)!) * 1000;
       } else if (twoThousand.group(2) != null) {
         val += double.tryParse(twoThousand.group(2)!) ?? 0;
+      } else if (twoThousand.group(3) != null) {
+        final key = twoThousand.group(3)!.replaceAll(RegExp(r'\s+'), ' ');
+        val += _hundredsWords[key] ?? 0;
       }
       return _ParsedMoney(val, 'syp', twoThousand.end);
     }
 
     final oneThousand = RegExp(
-      r'^الف(?:\s+و\s*(?:(نص|نصف|ربع)|(\d+)))?(?:\s*(?:ليرة|ل\.س|سوري))?',
+      r'^الف(?:\s+و\s*(?:(نص|نصف|ربع)|(\d+)|(مئة|مائة|مية|ميتين|مئتين|مائتين|تلت\s*مية|تلتمية|تلات\s*مية|تلاتمية|ثلاثمئة|اربع\s*مية|اربعمية|اربعمئة|خمس\s*مية|خمسمية|خمسمئة|ست\s*مية|ستمية|ستمئة|سبع\s*مية|سبعمية|سبعمئة|تمن\s*مية|تمنمية|ثمانمئة|تسع\s*مية|تسعمية|تسعمئة)))?(?:\s*(?:ليرة|ليرات|ل\.س|سوري|سورية))?',
     ).firstMatch(p);
     if (oneThousand != null) {
       double val = 1000;
@@ -378,11 +407,14 @@ class LocalArabicParser {
         val += _extractTrailingFraction(oneThousand.group(1)!) * 1000;
       } else if (oneThousand.group(2) != null) {
         val += double.tryParse(oneThousand.group(2)!) ?? 0;
+      } else if (oneThousand.group(3) != null) {
+        final key = oneThousand.group(3)!.replaceAll(RegExp(r'\s+'), ' ');
+        val += _hundredsWords[key] ?? 0;
       }
       return _ParsedMoney(val, 'syp', oneThousand.end);
     }
 
-    // Numeric or spoken number followed by unit/currency
+    // Numeric or spoken number followed by unit/currency/compound hundreds
     final tokens = p.split(RegExp(r'\s+'));
     final numRead = _readNumberFromTokens(tokens);
     if (numRead == null) return null;
@@ -418,17 +450,42 @@ class LocalArabicParser {
       } else if (t == 'وربع') {
         value += isThousand ? 250 : 0.25;
         idx++;
+      } else if (t.startsWith('و') && t.length > 1) {
+        final rest = t.substring(1);
+        final attachedNum = double.tryParse(rest);
+        if (attachedNum != null && isThousand && attachedNum < 1000) {
+          value += attachedNum;
+          idx++;
+        } else if (isThousand && _hundredsWords.containsKey(rest)) {
+          value += _hundredsWords[rest]!;
+          idx++;
+        } else if (isThousand &&
+            idx + 1 < tokens.length &&
+            _hundredsWords.containsKey('$rest ${tokens[idx + 1]}')) {
+          value += _hundredsWords['$rest ${tokens[idx + 1]}']!;
+          idx += 2;
+        } else {
+          break;
+        }
       } else if (t == 'و' && idx + 1 < tokens.length) {
         final next = tokens[idx + 1];
+        final nextNum = double.tryParse(next);
         if (next == 'نص' || next == 'نصف') {
           value += isThousand ? 500 : 0.5;
           idx += 2;
         } else if (next == 'ربع') {
           value += isThousand ? 250 : 0.25;
           idx += 2;
+        } else if (isThousand && nextNum != null && nextNum < 1000) {
+          value += nextNum;
+          idx += 2;
         } else if (_hundredsWords.containsKey(next)) {
           value += _hundredsWords[next]!;
           idx += 2;
+        } else if (idx + 2 < tokens.length &&
+            _hundredsWords.containsKey('$next ${tokens[idx + 2]}')) {
+          value += _hundredsWords['$next ${tokens[idx + 2]}']!;
+          idx += 3;
         } else {
           break;
         }
@@ -610,6 +667,10 @@ class LocalArabicParser {
         i++;
       } else if (_onesWords.containsKey(t)) {
         total += _onesWords[t]!;
+        foundAny = true;
+        i++;
+      } else if (t.startsWith('و') && _hundredsWords.containsKey(t.substring(1))) {
+        total += _hundredsWords[t.substring(1)]!;
         foundAny = true;
         i++;
       } else if (t.startsWith('و') && _tensWords.containsKey(t.substring(1))) {

@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:khair_voice_stocktake/services/local_arabic_parser.dart';
+import 'package:khair_voice_stocktake/services/number_parser.dart';
 
 void main() {
   final parser = LocalArabicParser();
@@ -179,6 +180,34 @@ void main() {
       expect(res2.price, 12000);
       expect(res2.cost, 10000);
       expect(res2.category, 'غذائيات');
+    });
+
+    test('16. Compound Syrian numbers: 25 ألف و500, خمسمية ليرة, دولار وربع, تلاتة آلاف وخمسمية', () {
+      final r1 = parser.parse('شاي، 10 علب، مبيع 25 ألف و500، تكلفة 20 ألف وخمسمية');
+      expect(r1.price, 25500);
+      expect(r1.cost, 20500);
+
+      final r2 = parser.parse('بسكويت، 12 حبة، سعر خمسمية ليرة، تكلفة تلت مية ليرة');
+      expect(r2.price, 500);
+      expect(r2.cost, 300);
+
+      final r3 = parser.parse('عصير، 6 علب، سعر دولار وربع، تكلفة دولار');
+      expect(r3.price, 1.25);
+      expect(r3.priceCurrency, 'usd');
+      expect(r3.cost, 1.0);
+      expect(r3.costCurrency, 'usd');
+
+      final r4 = parser.parse('معكرونة، 8 أكياس، مبيع تلاتة آلاف وخمسمية، جملة ألفين وخمسمية');
+      expect(r4.price, 3500);
+      expect(r4.cost, 2500);
+    });
+
+    test('17. parseLocalizedDouble handles Arabic/Persian numerals and thousand commas', () {
+      expect(parseLocalizedDouble('٢٨٠٠٠'), 28000);
+      expect(parseLocalizedDouble('١٥,٠٠٠'), 15000);
+      expect(parseLocalizedDouble('٢٫٥'), 2.5);
+      expect(parseLocalizedDouble('28,500.75'), 28500.75);
+      expect(parseLocalizedDouble('  '), isNull);
     });
   });
 }

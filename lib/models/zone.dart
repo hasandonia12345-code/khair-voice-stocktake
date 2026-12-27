@@ -43,11 +43,13 @@ class ZoneSummary {
   final int itemCount;
   final double totalPieces;
   final int pendingAudioCount;
+  final int parsedCount;
 
   const ZoneSummary({
     required this.zone,
     required this.itemCount,
     required this.totalPieces,
     required this.pendingAudioCount,
+    this.parsedCount = 0,
   });
 }

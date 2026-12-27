@@ -370,6 +370,11 @@ class StocktakeController extends ChangeNotifier {
   }
 
   Future<void> deleteZone(String zoneId) async {
+    final zoneItems = await db.getItemsByZone(zoneId);
+    for (final item in zoneItems) {
+      _backgroundQueueIds.remove(item.id);
+      await _deleteAudioFileSilently(item.audioPath);
+    }
     await db.deleteZone(zoneId);
     await refreshOverview();
   }
@@ -442,11 +447,15 @@ class StocktakeController extends ChangeNotifier {
 
   Future<void> deleteItem(String itemId) async {
     _backgroundQueueIds.remove(itemId);
+    final existing = await db.getItemById(itemId);
     await db.deleteItem(itemId);
+    await _deleteAudioFileSilently(existing?.audioPath);
     await refreshOverview();
   }
 
   /// Saves a recorded audio clip immediately as `pending_audio` in SQLite.
+  /// Preserves existing item fields if re-recording an existing item so no prior
+  /// manual edits are lost if the device goes offline.
   Future<StocktakeItem> enqueuePendingAudio({
     required String zoneId,
     required String barcode,
@@ -454,16 +463,37 @@ class StocktakeController extends ChangeNotifier {
     String? existingItemId,
   }) async {
     final now = DateTime.now().toUtc();
-    final item = StocktakeItem(
-      id: existingItemId ?? 'item_${now.microsecondsSinceEpoch}',
-      zoneId: zoneId,
-      barcode: barcode.trim(),
-      audioPath: audioPath,
-      status: StocktakeItemStatus.pendingAudio,
-      missingFields: const ['name', 'price', 'cost', 'quantity'],
-      createdAt: now,
-      updatedAt: now,
-    );
+    final existing =
+        existingItemId != null ? await db.getItemById(existingItemId) : null;
+
+    if (existing != null &&
+        existing.audioPath != null &&
+        existing.audioPath != audioPath) {
+      await _deleteAudioFileSilently(existing.audioPath);
+    }
+
+    final StocktakeItem item;
+    if (existing != null) {
+      item = existing.copyWith(
+        zoneId: zoneId,
+        barcode: barcode.trim(),
+        audioPath: audioPath,
+        status: StocktakeItemStatus.pendingAudio,
+        updatedAt: now,
+      );
+    } else {
+      item = StocktakeItem(
+        id: existingItemId ?? 'item_${now.microsecondsSinceEpoch}',
+        zoneId: zoneId,
+        barcode: barcode.trim(),
+        audioPath: audioPath,
+        status: StocktakeItemStatus.pendingAudio,
+        missingFields: const ['name', 'price', 'cost', 'quantity'],
+        createdAt: now,
+        updatedAt: now,
+      );
+    }
+
     await db.upsertItem(item);
     await refreshOverview();
     return item;
@@ -597,17 +627,24 @@ class StocktakeController extends ChangeNotifier {
     StocktakeItem item,
     ParsedVoiceResult parsed, {
     StocktakeItemStatus targetStatus = StocktakeItemStatus.parsed,
+    bool overwriteExisting = false,
   }) async {
     final updated = item.copyWith(
-      name: parsed.name ?? item.name,
-      quantity: parsed.quantity ?? item.quantity,
+      name: overwriteExisting ? (parsed.name ?? '') : (parsed.name ?? item.name),
+      quantity: overwriteExisting
+          ? (parsed.quantity ?? 1)
+          : (parsed.quantity ?? item.quantity),
       unit: parsed.unit,
-      rawPrice: parsed.price ?? item.rawPrice,
-      priceCurrency:
-          parsed.price != null ? parsed.priceCurrency : item.priceCurrency,
-      rawCost: parsed.cost ?? item.rawCost,
-      costCurrency:
-          parsed.cost != null ? parsed.costCurrency : item.costCurrency,
+      rawPrice: overwriteExisting ? parsed.price : (parsed.price ?? item.rawPrice),
+      clearRawPrice: overwriteExisting && parsed.price == null,
+      priceCurrency: overwriteExisting
+          ? parsed.priceCurrency
+          : (parsed.price != null ? parsed.priceCurrency : item.priceCurrency),
+      rawCost: overwriteExisting ? parsed.cost : (parsed.cost ?? item.rawCost),
+      clearRawCost: overwriteExisting && parsed.cost == null,
+      costCurrency: overwriteExisting
+          ? parsed.costCurrency
+          : (parsed.cost != null ? parsed.costCurrency : item.costCurrency),
       category: parsed.category,
       transcript: parsed.transcript,
       confidence: parsed.confidence,
@@ -620,7 +657,8 @@ class StocktakeController extends ChangeNotifier {
     return updated;
   }
 
-  /// Re-runs transcription on a single item using the active AI provider.
+  /// Re-runs transcription on a single item using the active AI provider,
+  /// wiping stale values from earlier faulty transcriptions.
   Future<StocktakeItem> retranscribeSingleItem(
     StocktakeItem item, {
     bool allowFallback = false,
@@ -637,6 +675,7 @@ class StocktakeController extends ChangeNotifier {
       item,
       parsed,
       targetStatus: StocktakeItemStatus.parsed,
+      overwriteExisting: true,
     );
   }
 
@@ -704,29 +743,63 @@ class StocktakeController extends ChangeNotifier {
     );
   }
 
-  Future<File> exportAllZonesAndShare() async {
+  Future<int> countExportableForAll({bool savedOnly = true}) async {
     final items = await db.getAllItems();
-    return exporter.exportAndShare(
+    return exporter.filterExportable(items, savedOnly: savedOnly).length;
+  }
+
+  Future<int> countExportableForZone(
+    String zoneId, {
+    bool savedOnly = true,
+  }) async {
+    final items = await db.getItemsByZone(zoneId);
+    return exporter.filterExportable(items, savedOnly: savedOnly).length;
+  }
+
+  Future<KhairExportResult> exportAllZonesAndShare({
+    bool savedOnly = true,
+  }) async {
+    final items = await db.getAllItems();
+    return exporter.exportAndShareWithCount(
       items: items,
       exchangeRate: _exchangeRate,
       mergeDuplicateBarcodes: true,
+      savedOnly: savedOnly,
     );
   }
 
-  Future<File> exportSingleZoneAndShare(Zone zone) async {
+  Future<KhairExportResult> exportSingleZoneAndShare(
+    Zone zone, {
+    bool savedOnly = true,
+  }) async {
     final items = await db.getItemsByZone(zone.id);
-    return exporter.exportAndShare(
+    return exporter.exportAndShareWithCount(
       items: items,
       exchangeRate: _exchangeRate,
       mergeDuplicateBarcodes: true,
+      savedOnly: savedOnly,
       zoneSuffix: zone.name,
     );
   }
 
   Future<void> clearAllStocktakeData() async {
     _backgroundQueueIds.clear();
+    final allItems = await db.getAllItems();
+    for (final item in allItems) {
+      await _deleteAudioFileSilently(item.audioPath);
+    }
     await db.clearAllData();
     await refreshOverview();
+  }
+
+  Future<void> _deleteAudioFileSilently(String? path) async {
+    if (path == null || path.trim().isEmpty) return;
+    try {
+      final file = File(path);
+      if (await file.exists()) {
+        await file.delete();
+      }
+    } catch (_) {}
   }
 
   @override

@@ -143,7 +143,8 @@ class StocktakeDb {
         z.created_at,
         COUNT(i.id) AS item_count,
         COALESCE(SUM(i.quantity), 0) AS total_pieces,
-        COALESCE(SUM(CASE WHEN i.status = 'pending_audio' THEN 1 ELSE 0 END), 0) AS pending_audio_count
+        COALESCE(SUM(CASE WHEN i.status = 'pending_audio' THEN 1 ELSE 0 END), 0) AS pending_audio_count,
+        COALESCE(SUM(CASE WHEN i.status = 'parsed' THEN 1 ELSE 0 END), 0) AS parsed_count
       FROM zones z
       LEFT JOIN stocktake_items i ON i.zone_id = z.id
       GROUP BY z.id, z.name, z.created_at
@@ -160,6 +161,7 @@ class StocktakeDb {
         itemCount: (row['item_count'] as num).toInt(),
         totalPieces: (row['total_pieces'] as num).toDouble(),
         pendingAudioCount: (row['pending_audio_count'] as num).toInt(),
+        parsedCount: (row['parsed_count'] as num).toInt(),
       );
     }).toList();
   }

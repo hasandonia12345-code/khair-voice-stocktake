@@ -168,7 +168,7 @@ class ZonesScreen extends StatelessWidget {
               Expanded(
                 child: summaries.isEmpty
                     ? _EmptyZonesPlaceholder(
-                        onAddZone: () => _showAddZoneDialog(context),
+                        onAddZone: () => _showZoneNameDialog(context),
                       )
                     : ListView.separated(
                         padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
@@ -189,6 +189,10 @@ class ZonesScreen extends StatelessWidget {
                                 ),
                               );
                             },
+                            onRenameZone: () => _showZoneNameDialog(
+                              context,
+                              existingZone: summary.zone,
+                            ),
                             onExportZone: () =>
                                 _handleExportSingleZone(context, summary),
                             onDeleteZone: () =>
@@ -200,7 +204,7 @@ class ZonesScreen extends StatelessWidget {
             ],
           ),
           floatingActionButton: FloatingActionButton.extended(
-            onPressed: () => _showAddZoneDialog(context),
+            onPressed: () => _showZoneNameDialog(context),
             icon: const Icon(Icons.add_rounded),
             label: const Text('إضافة قسم / رف'),
           ),
@@ -218,73 +222,25 @@ class ZonesScreen extends StatelessWidget {
     );
   }
 
-  Future<void> _showAddZoneDialog(BuildContext context) async {
-    final textCtrl = TextEditingController();
-    final created = await showDialog<String>(
+  Future<void> _showZoneNameDialog(
+    BuildContext context, {
+    Zone? existingZone,
+  }) async {
+    final result = await showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('إضافة قسم أو رف جديد'),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              TextField(
-                controller: textCtrl,
-                autofocus: true,
-                textInputAction: TextInputAction.done,
-                decoration: const InputDecoration(
-                  labelText: 'اسم القسم / الرف',
-                  hintText: 'مثال: رف المشروبات',
-                  border: OutlineInputBorder(),
-                ),
-                onSubmitted: (val) {
-                  if (val.trim().isNotEmpty) {
-                    Navigator.pop(ctx, val.trim());
-                  }
-                },
-              ),
-              const SizedBox(height: 12),
-              const Text(
-                'اقتراحات سريعة:',
-                style: TextStyle(fontSize: 12, color: Colors.black54),
-              ),
-              const SizedBox(height: 6),
-              Wrap(
-                spacing: 6,
-                runSpacing: 6,
-                children: _suggestedZones
-                    .map(
-                      (s) => ActionChip(
-                        label: Text(s),
-                        onPressed: () {
-                          textCtrl.text = s;
-                        },
-                      ),
-                    )
-                    .toList(),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('إلغاء'),
-          ),
-          FilledButton(
-            onPressed: () {
-              final name = textCtrl.text.trim();
-              if (name.isNotEmpty) Navigator.pop(ctx, name);
-            },
-            child: const Text('إنشاء'),
-          ),
-        ],
+      builder: (_) => _ZoneNameDialog(
+        initialName: existingZone?.name ?? '',
+        isRename: existingZone != null,
+        suggestions: _suggestedZones,
       ),
     );
 
-    if (created != null && created.isNotEmpty) {
-      await controller.createZone(created);
+    if (result != null && result.trim().isNotEmpty) {
+      if (existingZone != null) {
+        await controller.renameZone(existingZone.id, result.trim());
+      } else {
+        await controller.createZone(result.trim());
+      }
     }
   }
 
@@ -294,7 +250,7 @@ class ZonesScreen extends StatelessWidget {
       builder: (ctx) => AlertDialog(
         title: const Text('حذف القسم'),
         content: Text(
-          'هل تريد حذف قسم «${zone.name}» مع كافة المواد المسجلة داخله؟ لا يمكن التراجع عن هذا الإجراء.',
+          'هل تريد حذف قسم «${zone.name}» مع كافة المواد والتسجيلات الصوتية داخله؟ لا يمكن التراجع عن هذا الإجراء.',
         ),
         actions: [
           TextButton(
@@ -316,16 +272,37 @@ class ZonesScreen extends StatelessWidget {
 
   Future<void> _handleExportAll(BuildContext context) async {
     final pending = controller.pendingAudioCount;
-    if (pending > 0) {
-      final proceed = await _showPendingWarningDialog(context, pending);
+    final parsed = controller.parsedReadyCount;
+    if (pending > 0 || parsed > 0) {
+      final proceed = await _showUnfinishedExportWarning(
+        context,
+        pendingCount: pending,
+        parsedCount: parsed,
+      );
       if (proceed != true) return;
     }
+
+    final exportableCount = await controller.countExportableForAll();
+    if (!context.mounted) return;
+    if (exportableCount == 0) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'لا توجد مواد محفوظة ومعتمدة للتصدير بعد. راجع واحفظ المواد أولاً.',
+          ),
+        ),
+      );
+      return;
+    }
+
     try {
-      final file = await controller.exportAllZonesAndShare();
+      final result = await controller.exportAllZonesAndShare();
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('تم تجهيز ملف التصدير المدمج: ${file.path.split('/').last}'),
+          content: Text(
+            'تم تصدير ${result.productCount} مادة معتمدة: ${result.file.path.split('/').last}',
+          ),
         ),
       );
     } catch (e) {
@@ -340,17 +317,37 @@ class ZonesScreen extends StatelessWidget {
     BuildContext context,
     ZoneSummary summary,
   ) async {
-    if (summary.pendingAudioCount > 0) {
-      final proceed =
-          await _showPendingWarningDialog(context, summary.pendingAudioCount);
+    if (summary.pendingAudioCount > 0 || summary.parsedCount > 0) {
+      final proceed = await _showUnfinishedExportWarning(
+        context,
+        pendingCount: summary.pendingAudioCount,
+        parsedCount: summary.parsedCount,
+      );
       if (proceed != true) return;
     }
+
+    final exportableCount =
+        await controller.countExportableForZone(summary.zone.id);
+    if (!context.mounted) return;
+    if (exportableCount == 0) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'لا توجد مواد محفوظة ومعتمدة في قسم «${summary.zone.name}» للتصدير بعد.',
+          ),
+        ),
+      );
+      return;
+    }
+
     try {
-      final file = await controller.exportSingleZoneAndShare(summary.zone);
+      final result = await controller.exportSingleZoneAndShare(summary.zone);
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('تم تصدير قسم «${summary.zone.name}»: ${file.path.split('/').last}'),
+          content: Text(
+            'تم تصدير ${result.productCount} مادة من قسم «${summary.zone.name}»: ${result.file.path.split('/').last}',
+          ),
         ),
       );
     } catch (e) {
@@ -361,16 +358,25 @@ class ZonesScreen extends StatelessWidget {
     }
   }
 
-  Future<bool?> _showPendingWarningDialog(
-    BuildContext context,
-    int pendingCount,
-  ) {
+  Future<bool?> _showUnfinishedExportWarning(
+    BuildContext context, {
+    required int pendingCount,
+    required int parsedCount,
+  }) {
+    final details = <String>[];
+    if (pendingCount > 0) {
+      details.add('• $pendingCount تسجيل صوتي بانتظار التفريغ.');
+    }
+    if (parsedCount > 0) {
+      details.add('• $parsedCount مادة مفرّغة بانتظار المراجعة والحفظ.');
+    }
+
     return showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('تنبيه قبل التصدير'),
         content: Text(
-          'يوجد $pendingCount تسجيل صوتي بانتظار التفريغ ولم يتم تحويلها لمواد بعد. لن تُدرج التسجيلات غير المفرّغة في ملف التصدير.\n\nهل تريد فتح شاشة الطابور أو المتابعة بالتصدير الآن؟',
+          'يوجد عناصر غير معتمدة بعد:\n${details.join('\n')}\n\nلن تُدرج إلا المواد المعتمدة والمحفوظة فقط في ملف التصدير.\nهل تريد فتح شاشة المراجعة أو المتابعة بتصدير المحفوظ فقط؟',
         ),
         actions: [
           TextButton(
@@ -378,11 +384,11 @@ class ZonesScreen extends StatelessWidget {
               Navigator.pop(ctx, false);
               _openAudioQueue(context);
             },
-            child: const Text('فتح الطابور الصوتي'),
+            child: const Text('فتح طابور المراجعة'),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('متابعة التصدير'),
+            child: const Text('تصدير المحفوظ فقط'),
           ),
         ],
       ),
@@ -392,6 +398,104 @@ class ZonesScreen extends StatelessWidget {
   static String _formatQty(double qty) {
     if (qty == qty.roundToDouble()) return qty.round().toString();
     return qty.toStringAsFixed(2);
+  }
+}
+
+class _ZoneNameDialog extends StatefulWidget {
+  final String initialName;
+  final bool isRename;
+  final List<String> suggestions;
+
+  const _ZoneNameDialog({
+    required this.initialName,
+    required this.isRename,
+    required this.suggestions,
+  });
+
+  @override
+  State<_ZoneNameDialog> createState() => _ZoneNameDialogState();
+}
+
+class _ZoneNameDialogState extends State<_ZoneNameDialog> {
+  late final TextEditingController _textCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _textCtrl = TextEditingController(text: widget.initialName);
+  }
+
+  @override
+  void dispose() {
+    _textCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(
+        widget.isRename ? 'إعادة تسمية القسم' : 'إضافة قسم أو رف جديد',
+      ),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            TextField(
+              controller: _textCtrl,
+              autofocus: true,
+              textInputAction: TextInputAction.done,
+              decoration: const InputDecoration(
+                labelText: 'اسم القسم / الرف',
+                hintText: 'مثال: رف المشروبات',
+                border: OutlineInputBorder(),
+              ),
+              onSubmitted: (val) {
+                if (val.trim().isNotEmpty) {
+                  Navigator.pop(context, val.trim());
+                }
+              },
+            ),
+            if (!widget.isRename) ...[
+              const SizedBox(height: 12),
+              const Text(
+                'اقتراحات سريعة:',
+                style: TextStyle(fontSize: 12, color: Colors.black54),
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: widget.suggestions
+                    .map(
+                      (s) => ActionChip(
+                        label: Text(s),
+                        onPressed: () {
+                          _textCtrl.text = s;
+                        },
+                      ),
+                    )
+                    .toList(),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('إلغاء'),
+        ),
+        FilledButton(
+          onPressed: () {
+            final name = _textCtrl.text.trim();
+            if (name.isNotEmpty) Navigator.pop(context, name);
+          },
+          child: Text(widget.isRename ? 'حفظ' : 'إنشاء'),
+        ),
+      ],
+    );
   }
 }
 
@@ -439,12 +543,14 @@ class _StatCard extends StatelessWidget {
 class _ZoneCard extends StatelessWidget {
   final ZoneSummary summary;
   final VoidCallback onTap;
+  final VoidCallback onRenameZone;
   final VoidCallback onExportZone;
   final VoidCallback onDeleteZone;
 
   const _ZoneCard({
     required this.summary,
     required this.onTap,
+    required this.onRenameZone,
     required this.onExportZone,
     required this.onDeleteZone,
   });
@@ -495,6 +601,12 @@ class _ZoneCard extends StatelessWidget {
                           color: Colors.blueGrey.withValues(alpha: 0.12),
                           textColor: Colors.blueGrey.shade800,
                         ),
+                        if (summary.parsedCount > 0)
+                          _MiniChip(
+                            label: '${summary.parsedCount} للمراجعة',
+                            color: Colors.green.shade50,
+                            textColor: Colors.green.shade900,
+                          ),
                         if (summary.pendingAudioCount > 0)
                           _MiniChip(
                             label: '${summary.pendingAudioCount} بانتظار التفريغ',
@@ -508,10 +620,21 @@ class _ZoneCard extends StatelessWidget {
               ),
               PopupMenuButton<String>(
                 onSelected: (value) {
+                  if (value == 'rename') onRenameZone();
                   if (value == 'export') onExportZone();
                   if (value == 'delete') onDeleteZone();
                 },
                 itemBuilder: (_) => const [
+                  PopupMenuItem(
+                    value: 'rename',
+                    child: Row(
+                      children: [
+                        Icon(Icons.edit_outlined, size: 18),
+                        SizedBox(width: 8),
+                        Text('إعادة تسمية القسم'),
+                      ],
+                    ),
+                  ),
                   PopupMenuItem(
                     value: 'export',
                     child: Row(

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../services/gemini_voice_service.dart';
 import '../services/groq_voice_service.dart';
+import '../services/number_parser.dart';
 import '../state/stocktake_controller.dart';
 
 class SettingsScreen extends StatefulWidget {
@@ -71,7 +72,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _saveSettings() async {
-    final rate = double.tryParse(_rateCtrl.text.trim()) ?? 15000;
+    final rate = parseLocalizedDouble(_rateCtrl.text) ?? 15000;
     await widget.controller.updateSettings(
       aiProvider: _selectedProvider,
       geminiApiKey: _apiKeyCtrl.text,
@@ -342,11 +343,74 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 icon: const Icon(Icons.save_rounded),
                 label: const Text('حفظ الإعدادات'),
               ),
+              const Divider(height: 36),
+              OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: Colors.red.shade700,
+                  side: BorderSide(color: Colors.red.shade300),
+                  padding: const EdgeInsets.symmetric(vertical: 12),
+                ),
+                onPressed: _confirmClearAllData,
+                icon: const Icon(Icons.delete_forever_rounded),
+                label: const Text('إفراغ بيانات الجرد بالكامل (بدء جرد جديد)'),
+              ),
             ],
           ),
         );
       },
     );
+  }
+
+  Future<void> _confirmClearAllData() async {
+    final firstOk = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('إفراغ بيانات الجرد'),
+        content: const Text(
+          'سيؤدي هذا إلى حذف جميع الأقسام والمواد والتسجيلات الصوتية المحلية (مع الإبقاء على مفاتيح الـ API والإعدادات). هل تريد المتابعة؟',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('إلغاء'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Colors.red.shade700),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('متابعة'),
+          ),
+        ],
+      ),
+    );
+    if (firstOk != true || !mounted) return;
+
+    final secondOk = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('تأكيد نهائي'),
+        content: const Text(
+          'تأكد أنك قمت بتصدير ملف JSON قبل الحذف. هل أنت متأكد 100% من مسح الجرد بالكامل؟',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('تراجع'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Colors.red.shade800),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('نعم، امسح الكل'),
+          ),
+        ],
+      ),
+    );
+    if (secondOk == true) {
+      await widget.controller.clearAllStocktakeData();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('تم مسح بيانات الجرد بنجاح لبدء جرد جديد')),
+      );
+    }
   }
 
   String _providerDescription(VoiceAiProvider provider) {

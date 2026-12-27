@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../models/stocktake_item.dart';
+import '../services/gemini_voice_service.dart';
 import '../state/stocktake_controller.dart';
 
 class AudioQueueScreen extends StatefulWidget {
@@ -14,6 +15,7 @@ class AudioQueueScreen extends StatefulWidget {
 
 class _AudioQueueScreenState extends State<AudioQueueScreen> {
   String? _playingItemId;
+  String? _retranscribingItemId;
 
   @override
   void dispose() {
@@ -35,10 +37,12 @@ class _AudioQueueScreenState extends State<AudioQueueScreen> {
   }
 
   Future<void> _runBatchGemini() async {
-    if (widget.controller.geminiApiKey.trim().isEmpty) {
+    if (!widget.controller.hasActiveAiKey) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('يرجى إضافة مفتاح Gemini API أولاً من شاشة الإعدادات.'),
+        SnackBar(
+          content: Text(
+            'يرجى إضافة مفتاح API للمزوّد المختار (${widget.controller.activeProviderLabel}) من شاشة الإعدادات.',
+          ),
         ),
       );
       return;
@@ -97,6 +101,46 @@ class _AudioQueueScreenState extends State<AudioQueueScreen> {
         content: Text('تم حفظ «${item.name}»'),
       ),
     );
+  }
+
+  Future<void> _retranscribeItem(StocktakeItem item) async {
+    if (_retranscribingItemId != null) return;
+    if (!widget.controller.hasActiveAiKey) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'يرجى إضافة مفتاح API للمزوّد المختار (${widget.controller.activeProviderLabel}) من شاشة الإعدادات.',
+          ),
+        ),
+      );
+      return;
+    }
+
+    setState(() => _retranscribingItemId = item.id);
+    try {
+      await widget.controller.retranscribeSingleItem(
+        item,
+        allowFallback: false,
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          duration: const Duration(seconds: 2),
+          content: Text(
+            'تمت إعادة التفريغ بنجاح عبر ${widget.controller.activeProviderLabel}',
+          ),
+        ),
+      );
+    } on GeminiVoiceException catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('تعذّرت إعادة التفريغ: ${e.message}')),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _retranscribingItemId = null);
+      }
+    }
   }
 
   Future<void> _confirmDeleteItem(StocktakeItem item) async {
@@ -477,7 +521,7 @@ class _AudioQueueScreenState extends State<AudioQueueScreen> {
                         label: Text(
                           isProcessing
                               ? 'جاري التفريغ (${widget.controller.queueProcessedCount}/${widget.controller.queueTotalCount})...'
-                              : 'تفريغ المعلّق عبر Gemini الآن ($pendingCount)',
+                              : 'تفريغ المعلّق الآن ($pendingCount)',
                         ),
                       ),
                     ],
@@ -573,7 +617,8 @@ class _AudioQueueScreenState extends State<AudioQueueScreen> {
                                           ],
                                         ),
                                       ),
-                                      if (isUploading)
+                                      if (isUploading ||
+                                          _retranscribingItemId == item.id)
                                         const SizedBox(
                                           width: 18,
                                           height: 18,
@@ -581,7 +626,21 @@ class _AudioQueueScreenState extends State<AudioQueueScreen> {
                                             strokeWidth: 2,
                                           ),
                                         )
-                                      else
+                                      else ...[
+                                        if (item.audioPath != null &&
+                                            item.audioPath!.isNotEmpty)
+                                          IconButton(
+                                            tooltip:
+                                                'إعادة التفريغ بالمحرك المختار',
+                                            icon: Icon(
+                                              Icons.refresh_rounded,
+                                              color: Theme.of(context)
+                                                  .colorScheme
+                                                  .primary,
+                                            ),
+                                            onPressed: () =>
+                                                _retranscribeItem(item),
+                                          ),
                                         IconButton(
                                           tooltip: 'حذف',
                                           icon: Icon(
@@ -591,6 +650,7 @@ class _AudioQueueScreenState extends State<AudioQueueScreen> {
                                           onPressed: () =>
                                               _confirmDeleteItem(item),
                                         ),
+                                      ],
                                     ],
                                   ),
                                   if (!isPending) ...[

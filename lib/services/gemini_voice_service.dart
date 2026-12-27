@@ -17,12 +17,20 @@ class GeminiVoiceException implements Exception {
     this.statusCode,
   });
 
+  bool get isOverloadOrRateLimit =>
+      statusCode == 429 ||
+      statusCode == 500 ||
+      statusCode == 502 ||
+      statusCode == 503 ||
+      statusCode == 504;
+
   @override
   String toString() => 'GeminiVoiceException: $message';
 }
 
 class GeminiVoiceService {
-  static const String defaultModel = 'gemini-3.5-flash-lite';
+  static const String defaultModel = 'gemini-3.5-flash';
+  static const String defaultFallbackModel = 'gemini-3.5-flash-lite';
   static const String defaultEndpoint = 'https://generativelanguage.googleapis.com';
 
   static const String systemPrompt = '''
@@ -43,7 +51,7 @@ class GeminiVoiceService {
 }
 
 القواعد الصارمة:
-1. استمع ببطء ودقة متناهية للصوت العربي أولاً وفرّغ كل كلمة منطوقة حرفياً في حقل transcript، ثم استخرج الأرقام من كلام الموظف فقط دون تخمين:
+1. استمع ببطء ودقة متناهية للصوت العربي أولاً وفرّغ كل كلمة منطوقة حرفياً في حقل transcript، ثم استخرج الأرقام من كلام الموظف فقط دون تخمين وتأكّد من تطابق كل رقم في الحقول الرقمية مع النص المفرّغ في transcript:
    - انتبه بدقة عالية للفارق الصوتي في اللهجة السورية/الشامية بين الأرقام:
      * "مية" أو "مئة" أو "ميّة" = 100 (لا تخلطها أبداً مع 7 أو أي رقم آخر).
      * "ميتين" أو "مئتين" = 200، "تلت مية" = 300، "أربع مية" = 400، "خمس مية" = 500.
@@ -63,18 +71,61 @@ class GeminiVoiceService {
 6. إذا لم يُذكر أي حقل في الصوت (مثل التكلفة أو السعر أو الكمية)، أرجع قيمته null وأضف اسم الحقل إلى missingFields ولا تخترع أي رقم أبداً.
 ''';
 
+  static const Map<String, dynamic> _responseSchema = {
+    'type': 'OBJECT',
+    'properties': {
+      'transcript': {'type': 'STRING'},
+      'name': {'type': 'STRING', 'nullable': true},
+      'quantity': {'type': 'NUMBER', 'nullable': true},
+      'unit': {
+        'type': 'STRING',
+        'enum': ['piece', 'kg'],
+      },
+      'price': {'type': 'NUMBER', 'nullable': true},
+      'priceCurrency': {
+        'type': 'STRING',
+        'enum': ['syp', 'usd'],
+      },
+      'cost': {'type': 'NUMBER', 'nullable': true},
+      'costCurrency': {
+        'type': 'STRING',
+        'enum': ['syp', 'usd'],
+      },
+      'category': {'type': 'STRING'},
+      'confidence': {'type': 'NUMBER'},
+      'missingFields': {
+        'type': 'ARRAY',
+        'items': {'type': 'STRING'},
+      },
+    },
+    'required': [
+      'transcript',
+      'unit',
+      'priceCurrency',
+      'costCurrency',
+      'category',
+      'confidence',
+      'missingFields',
+    ],
+  };
+
   final http.Client _client;
   final Duration timeout;
+  final int maxRetries;
+  final Duration initialRetryDelay;
 
   GeminiVoiceService({
     http.Client? client,
     this.timeout = const Duration(seconds: 30),
+    this.maxRetries = 2,
+    this.initialRetryDelay = const Duration(milliseconds: 1200),
   }) : _client = client ?? http.Client();
 
   Future<ParsedVoiceResult> transcribeAndParseAudio({
     required String audioPath,
     required String apiKey,
     String model = defaultModel,
+    String? fallbackModel,
     String endpoint = defaultEndpoint,
   }) async {
     final trimmedKey = apiKey.trim();
@@ -105,6 +156,7 @@ class GeminiVoiceService {
       audioBytes: audioBytes,
       apiKey: trimmedKey,
       model: model,
+      fallbackModel: fallbackModel,
       endpoint: endpoint,
     );
   }
@@ -113,14 +165,81 @@ class GeminiVoiceService {
     required List<int> audioBytes,
     required String apiKey,
     String model = defaultModel,
+    String? fallbackModel,
     String endpoint = defaultEndpoint,
+  }) async {
+    final primaryModel = model.trim().isEmpty ? defaultModel : model.trim();
+    final secondaryModel = (fallbackModel ?? '').trim();
+
+    try {
+      return await _requestWithRetry(
+        audioBytes: audioBytes,
+        apiKey: apiKey,
+        model: primaryModel,
+        endpoint: endpoint,
+        retries: maxRetries,
+      );
+    } on GeminiVoiceException catch (primaryError) {
+      final canFallback = secondaryModel.isNotEmpty &&
+          secondaryModel != primaryModel &&
+          (primaryError.isOverloadOrRateLimit ||
+              primaryError.statusCode == 404);
+      if (!canFallback) {
+        rethrow;
+      }
+
+      return _requestWithRetry(
+        audioBytes: audioBytes,
+        apiKey: apiKey,
+        model: secondaryModel,
+        endpoint: endpoint,
+        retries: 1,
+      );
+    }
+  }
+
+  Future<ParsedVoiceResult> _requestWithRetry({
+    required List<int> audioBytes,
+    required String apiKey,
+    required String model,
+    required String endpoint,
+    required int retries,
+  }) async {
+    GeminiVoiceException? lastError;
+    for (int attempt = 0; attempt <= retries; attempt++) {
+      try {
+        return await _sendSingleRequest(
+          audioBytes: audioBytes,
+          apiKey: apiKey,
+          model: model,
+          endpoint: endpoint,
+        );
+      } on GeminiVoiceException catch (e) {
+        lastError = e;
+        final shouldRetry = attempt < retries && e.isOverloadOrRateLimit;
+        if (!shouldRetry) {
+          rethrow;
+        }
+        final delayMs = initialRetryDelay.inMilliseconds * (1 << attempt);
+        if (delayMs > 0) {
+          await Future<void>.delayed(Duration(milliseconds: delayMs));
+        }
+      }
+    }
+    throw lastError!;
+  }
+
+  Future<ParsedVoiceResult> _sendSingleRequest({
+    required List<int> audioBytes,
+    required String apiKey,
+    required String model,
+    required String endpoint,
   }) async {
     final base = endpoint.trim().isEmpty
         ? defaultEndpoint
         : endpoint.trim().replaceAll(RegExp(r'/+$'), '');
-    final activeModel = model.trim().isEmpty ? defaultModel : model.trim();
     final uri = Uri.parse(
-      '$base/v1beta/models/$activeModel:generateContent?key=${Uri.encodeQueryComponent(apiKey.trim())}',
+      '$base/v1beta/models/$model:generateContent?key=${Uri.encodeQueryComponent(apiKey.trim())}',
     );
 
     final payload = {
@@ -140,7 +259,8 @@ class GeminiVoiceService {
               },
             },
             {
-              'text': 'استمع للتسجيل الصوتي بدقة عالية باللهجة السورية/العربية، فرّغ النص حرفياً في transcript، وتحقق من كل رقم منطوق بدقة (مثل مية=100، ميتين=200، مية ألف=100000) ثم أرجع JSON الصارم المطلوب فقط.',
+              'text':
+                  'استمع للتسجيل الصوتي بدقة عالية باللهجة السورية/العربية، فرّغ النص حرفياً في transcript، وتحقق من كل رقم منطوق بدقة (مثل مية=100، ميتين=200، مية ألف=100000) ثم أرجع JSON الصارم المطلوب فقط.',
             },
           ],
         },
@@ -148,6 +268,7 @@ class GeminiVoiceService {
       'generationConfig': {
         'temperature': 0.0,
         'responseMimeType': 'application/json',
+        'responseSchema': _responseSchema,
       },
     };
 
@@ -188,7 +309,8 @@ class GeminiVoiceService {
       } catch (_) {}
       throw GeminiVoiceException(
         'فشل طلب Gemini API ($detail)',
-        isNetworkError: response.statusCode >= 500,
+        isNetworkError:
+            response.statusCode >= 500 || response.statusCode == 429,
         statusCode: response.statusCode,
       );
     }

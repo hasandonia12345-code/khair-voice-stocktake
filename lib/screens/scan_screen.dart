@@ -442,7 +442,7 @@ class _ScanScreenState extends State<ScanScreen> {
       await _loadZoneItems();
       if (!mounted) return;
       setState(() => _activeItem = null);
-      final hasKey = widget.controller.geminiApiKey.trim().isNotEmpty;
+      final hasKey = widget.controller.hasActiveAiKey;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           duration: const Duration(milliseconds: 1400),
@@ -1010,7 +1010,7 @@ class _ScanScreenState extends State<ScanScreen> {
             ),
             SizedBox(width: 12),
             Text(
-              'جاري التفريغ الذكي عبر Gemini Flash...',
+              'جاري التفريغ الذكي...',
               style: TextStyle(fontWeight: FontWeight.bold),
             ),
           ],

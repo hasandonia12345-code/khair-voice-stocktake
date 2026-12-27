@@ -9,8 +9,30 @@ import '../models/stocktake_item.dart';
 import '../models/zone.dart';
 import '../services/beep_service.dart';
 import '../services/gemini_voice_service.dart';
+import '../services/groq_voice_service.dart';
 import '../services/khair_exporter.dart';
 import '../services/local_arabic_parser.dart';
+
+enum VoiceAiProvider {
+  groqSmart('groq_smart'),
+  groqLocal('groq_local'),
+  gemini('gemini');
+
+  final String prefValue;
+  const VoiceAiProvider(this.prefValue);
+
+  static VoiceAiProvider fromPref(String? value) {
+    switch (value) {
+      case 'groq_smart':
+        return VoiceAiProvider.groqSmart;
+      case 'groq_local':
+        return VoiceAiProvider.groqLocal;
+      case 'gemini':
+      default:
+        return VoiceAiProvider.gemini;
+    }
+  }
+}
 
 class QueueProcessReport {
   final int total;
@@ -27,9 +49,15 @@ class QueueProcessReport {
 }
 
 class StocktakeController extends ChangeNotifier {
+  static const _kAiProvider = 'voice_ai_provider';
   static const _kApiKey = 'gemini_api_key';
   static const _kModel = 'gemini_model';
+  static const _kFallbackModel = 'gemini_fallback_model';
   static const _kEndpoint = 'gemini_endpoint';
+  static const _kGroqApiKey = 'groq_api_key';
+  static const _kGroqWhisperModel = 'groq_whisper_model';
+  static const _kGroqLlmModel = 'groq_llm_model';
+  static const _kGroqEndpoint = 'groq_endpoint';
   static const _kExchangeRate = 'exchange_rate';
   static const _kAutoSave = 'auto_save_on_next_scan';
   static const _kSoundEnabled = 'sound_enabled';
@@ -37,6 +65,7 @@ class StocktakeController extends ChangeNotifier {
 
   final StocktakeDb db;
   final GeminiVoiceService geminiService;
+  final GroqVoiceService groqService;
   final LocalArabicParser localParser;
   final KhairExporter exporter;
   final BeepService beepService;
@@ -44,11 +73,13 @@ class StocktakeController extends ChangeNotifier {
   StocktakeController({
     StocktakeDb? db,
     GeminiVoiceService? geminiService,
+    GroqVoiceService? groqService,
     LocalArabicParser? localParser,
     KhairExporter? exporter,
     BeepService? beepService,
   })  : db = db ?? StocktakeDb(),
         geminiService = geminiService ?? GeminiVoiceService(),
+        groqService = groqService ?? GroqVoiceService(),
         localParser = localParser ?? LocalArabicParser(),
         exporter = exporter ?? KhairExporter(),
         beepService = beepService ?? BeepService();
@@ -58,14 +89,32 @@ class StocktakeController extends ChangeNotifier {
   bool _initialized = false;
   bool get initialized => _initialized;
 
+  VoiceAiProvider _aiProvider = VoiceAiProvider.gemini;
+  VoiceAiProvider get aiProvider => _aiProvider;
+
   String _geminiApiKey = '';
   String get geminiApiKey => _geminiApiKey;
 
   String _geminiModel = GeminiVoiceService.defaultModel;
   String get geminiModel => _geminiModel;
 
+  String _geminiFallbackModel = GeminiVoiceService.defaultFallbackModel;
+  String get geminiFallbackModel => _geminiFallbackModel;
+
   String _geminiEndpoint = GeminiVoiceService.defaultEndpoint;
   String get geminiEndpoint => _geminiEndpoint;
+
+  String _groqApiKey = '';
+  String get groqApiKey => _groqApiKey;
+
+  String _groqWhisperModel = GroqVoiceService.defaultWhisperModel;
+  String get groqWhisperModel => _groqWhisperModel;
+
+  String _groqLlmModel = GroqVoiceService.defaultLlmModel;
+  String get groqLlmModel => _groqLlmModel;
+
+  String _groqEndpoint = GroqVoiceService.defaultEndpoint;
+  String get groqEndpoint => _groqEndpoint;
 
   double _exchangeRate = 15000;
   double get exchangeRate => _exchangeRate;
@@ -78,6 +127,27 @@ class StocktakeController extends ChangeNotifier {
 
   bool _backgroundVoiceUpload = true;
   bool get backgroundVoiceUpload => _backgroundVoiceUpload;
+
+  bool get hasActiveAiKey {
+    switch (_aiProvider) {
+      case VoiceAiProvider.gemini:
+        return _geminiApiKey.trim().isNotEmpty;
+      case VoiceAiProvider.groqSmart:
+      case VoiceAiProvider.groqLocal:
+        return _groqApiKey.trim().isNotEmpty;
+    }
+  }
+
+  String get activeProviderLabel {
+    switch (_aiProvider) {
+      case VoiceAiProvider.groqSmart:
+        return 'Groq (Whisper + Llama)';
+      case VoiceAiProvider.groqLocal:
+        return 'Groq Whisper + محلي';
+      case VoiceAiProvider.gemini:
+        return _geminiModel;
+    }
+  }
 
   List<ZoneSummary> _zoneSummaries = const [];
   List<ZoneSummary> get zoneSummaries => _zoneSummaries;
@@ -132,11 +202,21 @@ class StocktakeController extends ChangeNotifier {
   Future<void> init({bool loadPreferences = true}) async {
     if (loadPreferences) {
       final prefs = await SharedPreferences.getInstance();
+      _aiProvider = VoiceAiProvider.fromPref(prefs.getString(_kAiProvider));
       _geminiApiKey = prefs.getString(_kApiKey) ?? '';
       _geminiModel =
           prefs.getString(_kModel) ?? GeminiVoiceService.defaultModel;
+      _geminiFallbackModel = prefs.getString(_kFallbackModel) ??
+          GeminiVoiceService.defaultFallbackModel;
       _geminiEndpoint =
           prefs.getString(_kEndpoint) ?? GeminiVoiceService.defaultEndpoint;
+      _groqApiKey = prefs.getString(_kGroqApiKey) ?? '';
+      _groqWhisperModel = prefs.getString(_kGroqWhisperModel) ??
+          GroqVoiceService.defaultWhisperModel;
+      _groqLlmModel =
+          prefs.getString(_kGroqLlmModel) ?? GroqVoiceService.defaultLlmModel;
+      _groqEndpoint =
+          prefs.getString(_kGroqEndpoint) ?? GroqVoiceService.defaultEndpoint;
       _exchangeRate = prefs.getDouble(_kExchangeRate) ?? 15000;
       _autoSaveOnNextScan = prefs.getBool(_kAutoSave) ?? true;
       _soundEnabled = prefs.getBool(_kSoundEnabled) ?? true;
@@ -156,25 +236,51 @@ class StocktakeController extends ChangeNotifier {
   }
 
   Future<void> updateSettings({
+    VoiceAiProvider? aiProvider,
     String? geminiApiKey,
     String? geminiModel,
+    String? geminiFallbackModel,
     String? geminiEndpoint,
+    String? groqApiKey,
+    String? groqWhisperModel,
+    String? groqLlmModel,
+    String? groqEndpoint,
     double? exchangeRate,
     bool? autoSaveOnNextScan,
     bool? soundEnabled,
     bool? backgroundVoiceUpload,
     bool persist = true,
   }) async {
+    if (aiProvider != null) _aiProvider = aiProvider;
     if (geminiApiKey != null) _geminiApiKey = geminiApiKey.trim();
     if (geminiModel != null) {
       _geminiModel = geminiModel.trim().isEmpty
           ? GeminiVoiceService.defaultModel
           : geminiModel.trim();
     }
+    if (geminiFallbackModel != null) {
+      _geminiFallbackModel = geminiFallbackModel.trim();
+    }
     if (geminiEndpoint != null) {
       _geminiEndpoint = geminiEndpoint.trim().isEmpty
           ? GeminiVoiceService.defaultEndpoint
           : geminiEndpoint.trim();
+    }
+    if (groqApiKey != null) _groqApiKey = groqApiKey.trim();
+    if (groqWhisperModel != null) {
+      _groqWhisperModel = groqWhisperModel.trim().isEmpty
+          ? GroqVoiceService.defaultWhisperModel
+          : groqWhisperModel.trim();
+    }
+    if (groqLlmModel != null) {
+      _groqLlmModel = groqLlmModel.trim().isEmpty
+          ? GroqVoiceService.defaultLlmModel
+          : groqLlmModel.trim();
+    }
+    if (groqEndpoint != null) {
+      _groqEndpoint = groqEndpoint.trim().isEmpty
+          ? GroqVoiceService.defaultEndpoint
+          : groqEndpoint.trim();
     }
     if (exchangeRate != null && exchangeRate > 0) {
       _exchangeRate = exchangeRate;
@@ -192,15 +298,57 @@ class StocktakeController extends ChangeNotifier {
 
     if (persist) {
       final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_kAiProvider, _aiProvider.prefValue);
       await prefs.setString(_kApiKey, _geminiApiKey);
       await prefs.setString(_kModel, _geminiModel);
+      await prefs.setString(_kFallbackModel, _geminiFallbackModel);
       await prefs.setString(_kEndpoint, _geminiEndpoint);
+      await prefs.setString(_kGroqApiKey, _groqApiKey);
+      await prefs.setString(_kGroqWhisperModel, _groqWhisperModel);
+      await prefs.setString(_kGroqLlmModel, _groqLlmModel);
+      await prefs.setString(_kGroqEndpoint, _groqEndpoint);
       await prefs.setDouble(_kExchangeRate, _exchangeRate);
       await prefs.setBool(_kAutoSave, _autoSaveOnNextScan);
       await prefs.setBool(_kSoundEnabled, _soundEnabled);
       await prefs.setBool(_kBackgroundVoiceUpload, _backgroundVoiceUpload);
     }
     _safeNotify();
+  }
+
+  Future<ParsedVoiceResult> _transcribeAudioPath(
+    String audioPath, {
+    bool allowFallback = true,
+  }) async {
+    switch (_aiProvider) {
+      case VoiceAiProvider.groqSmart:
+        return groqService.transcribeAndParseAudio(
+          audioPath: audioPath,
+          apiKey: _groqApiKey,
+          whisperModel: _groqWhisperModel,
+          llmModel: _groqLlmModel,
+          endpoint: _groqEndpoint,
+          useLocalParserOnly: false,
+          localParser: localParser,
+        );
+      case VoiceAiProvider.groqLocal:
+        return groqService.transcribeAndParseAudio(
+          audioPath: audioPath,
+          apiKey: _groqApiKey,
+          whisperModel: _groqWhisperModel,
+          llmModel: _groqLlmModel,
+          endpoint: _groqEndpoint,
+          useLocalParserOnly: true,
+          localParser: localParser,
+        );
+      case VoiceAiProvider.gemini:
+        return geminiService.transcribeAndParseAudio(
+          audioPath: audioPath,
+          apiKey: _geminiApiKey,
+          model: _geminiModel,
+          fallbackModel: allowFallback ? _geminiFallbackModel : null,
+          endpoint: _geminiEndpoint,
+        );
+    }
   }
 
   // Zones
@@ -322,7 +470,7 @@ class StocktakeController extends ChangeNotifier {
   }
 
   /// Fire-and-forget: saves audio immediately to SQLite and triggers non-blocking
-  /// background Gemini transcription so the user can scan the next item right away.
+  /// background transcription so the user can scan the next item right away.
   Future<StocktakeItem> enqueueAndProcessInBackground({
     required String zoneId,
     required String barcode,
@@ -336,7 +484,7 @@ class StocktakeController extends ChangeNotifier {
       existingItemId: existingItemId,
     );
 
-    if (_geminiApiKey.trim().isNotEmpty) {
+    if (hasActiveAiKey) {
       if (!_backgroundQueueIds.contains(queued.id) &&
           _activeBackgroundItemId != queued.id) {
         _backgroundQueueIds.add(queued.id);
@@ -365,7 +513,7 @@ class StocktakeController extends ChangeNotifier {
       _activeBackgroundItemId = itemId;
       _safeNotify();
 
-      if (_geminiApiKey.trim().isEmpty) {
+      if (!hasActiveAiKey) {
         _activeBackgroundItemId = null;
         _backgroundQueueIds.clear();
         break;
@@ -380,11 +528,9 @@ class StocktakeController extends ChangeNotifier {
       }
 
       try {
-        final parsed = await geminiService.transcribeAndParseAudio(
-          audioPath: current.audioPath!,
-          apiKey: _geminiApiKey,
-          model: _geminiModel,
-          endpoint: _geminiEndpoint,
+        final parsed = await _transcribeAudioPath(
+          current.audioPath!,
+          allowFallback: true,
         );
         if (_disposed) break;
         final latest = await db.getItemById(itemId);
@@ -398,6 +544,9 @@ class StocktakeController extends ChangeNotifier {
         }
       } on GeminiVoiceException catch (e) {
         _lastBackgroundError = e.message;
+      }
+      if (_backgroundQueueIds.isNotEmpty && !_disposed) {
+        await Future<void>.delayed(const Duration(milliseconds: 350));
       }
     }
     _activeBackgroundItemId = null;
@@ -414,7 +563,7 @@ class StocktakeController extends ChangeNotifier {
     }
   }
 
-  /// Processes a single audio recording synchronously via Gemini Flash API.
+  /// Processes a single audio recording synchronously via the active AI provider.
   /// If API key is missing or network fails, keeps it as `pending_audio` in SQLite.
   Future<StocktakeItem> processAudioOrQueue({
     required String zoneId,
@@ -429,16 +578,14 @@ class StocktakeController extends ChangeNotifier {
       existingItemId: existingItemId,
     );
 
-    if (_geminiApiKey.trim().isEmpty) {
+    if (!hasActiveAiKey) {
       return queued;
     }
 
     try {
-      final parsed = await geminiService.transcribeAndParseAudio(
-        audioPath: audioPath,
-        apiKey: _geminiApiKey,
-        model: _geminiModel,
-        endpoint: _geminiEndpoint,
+      final parsed = await _transcribeAudioPath(
+        audioPath,
+        allowFallback: true,
       );
       return await applyParsedResult(queued, parsed);
     } on GeminiVoiceException {
@@ -473,7 +620,27 @@ class StocktakeController extends ChangeNotifier {
     return updated;
   }
 
-  /// Batch processes all `pending_audio` items sequentially via Gemini Flash API.
+  /// Re-runs transcription on a single item using the active AI provider.
+  Future<StocktakeItem> retranscribeSingleItem(
+    StocktakeItem item, {
+    bool allowFallback = false,
+  }) async {
+    final audioPath = item.audioPath;
+    if (audioPath == null || audioPath.isEmpty) {
+      throw const GeminiVoiceException('لا يوجد ملف صوتي محفوظ لهذه المادة.');
+    }
+    final parsed = await _transcribeAudioPath(
+      audioPath,
+      allowFallback: allowFallback,
+    );
+    return applyParsedResult(
+      item,
+      parsed,
+      targetStatus: StocktakeItemStatus.parsed,
+    );
+  }
+
+  /// Batch processes all `pending_audio` items sequentially via the active AI provider.
   Future<QueueProcessReport> processAllPendingAudio() async {
     if (_isProcessingQueue) {
       return const QueueProcessReport(total: 0, succeeded: 0, failed: 0);
@@ -504,11 +671,9 @@ class StocktakeController extends ChangeNotifier {
           lastError = 'مسار الصوت مفقود للمادة ${item.barcode}';
         } else {
           try {
-            final parsed = await geminiService.transcribeAndParseAudio(
-              audioPath: audioPath,
-              apiKey: _geminiApiKey,
-              model: _geminiModel,
-              endpoint: _geminiEndpoint,
+            final parsed = await _transcribeAudioPath(
+              audioPath,
+              allowFallback: true,
             );
             await applyParsedResult(
               item,

@@ -7,6 +7,7 @@ import 'package:http/testing.dart';
 import 'package:khair_voice_stocktake/data/stocktake_db.dart';
 import 'package:khair_voice_stocktake/models/stocktake_item.dart';
 import 'package:khair_voice_stocktake/services/gemini_voice_service.dart';
+import 'package:khair_voice_stocktake/services/secret_store.dart';
 import 'package:khair_voice_stocktake/state/stocktake_controller.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
@@ -61,12 +62,13 @@ void main() {
     final controller = StocktakeController(
       db: db,
       geminiService: GeminiVoiceService(client: mockClient),
+      secretStore: InMemorySecretStore(),
+      enableConnectivityMonitor: false,
     );
     await controller.init(loadPreferences: false);
 
     final zone = await controller.createZone('رف المشروبات');
 
-    // Step 1: No API key -> saved immediately as pending_audio
     final queued = await controller.processAudioOrQueue(
       zoneId: zone.id,
       barcode: '621004501',
@@ -75,7 +77,6 @@ void main() {
     expect(queued.status, StocktakeItemStatus.pendingAudio);
     expect(controller.pendingAudioCount, 1);
 
-    // Step 2: Add API key and process batch queue -> transitions to parsed
     await controller.updateSettings(
       geminiApiKey: 'test-api-key',
       persist: false,
@@ -94,7 +95,6 @@ void main() {
     expect(afterParse.rawPrice, 28000);
     expect(afterParse.rawCost, 23000);
 
-    // Step 3: User confirms and saves -> transitions to saved
     final saved = await controller.saveItem(afterParse);
     expect(saved.status, StocktakeItemStatus.saved);
     expect(controller.queueItems, isEmpty);
@@ -155,6 +155,8 @@ void main() {
     final controller = StocktakeController(
       db: db,
       geminiService: GeminiVoiceService(client: mockClient),
+      secretStore: InMemorySecretStore(),
+      enableConnectivityMonitor: false,
     );
     await controller.init(loadPreferences: false);
     await controller.updateSettings(
@@ -165,7 +167,6 @@ void main() {
 
     final zone = await controller.createZone('المستودع');
 
-    // Enqueue two items rapidly back-to-back without awaiting Gemini response
     final q1 = await controller.enqueueAndProcessInBackground(
       zoneId: zone.id,
       barcode: '111111',
@@ -181,14 +182,12 @@ void main() {
     expect(q2.status, StocktakeItemStatus.pendingAudio);
     expect(controller.isBackgroundUploading, isTrue);
 
-    // Wait for background worker to finish both items
     await controller.waitForBackgroundTasks();
 
     expect(controller.isBackgroundUploading, isFalse);
     expect(controller.pendingAudioCount, 0);
     expect(controller.parsedReadyCount, 2);
 
-    // Bulk confirm & save all ready parsed items
     final savedCount = await controller.saveAllReadyParsedItems();
     expect(savedCount, 2);
     expect(controller.totalReviewQueueCount, 0);
@@ -204,7 +203,8 @@ void main() {
   test(
       'Re-recording preserves existing data, retranscribe wipes stale wrong cost, delete removes audio file',
       () async {
-    final tempDir = await Directory.systemTemp.createTemp('khair_hardening_test');
+    final tempDir =
+        await Directory.systemTemp.createTemp('khair_hardening_test');
     final audio1 = File('${tempDir.path}/a1.m4a');
     final audio2 = File('${tempDir.path}/a2.m4a');
     await audio1.writeAsBytes([1, 2, 3]);
@@ -253,6 +253,8 @@ void main() {
         client: mockClient,
         initialRetryDelay: Duration.zero,
       ),
+      secretStore: InMemorySecretStore(),
+      enableConnectivityMonitor: false,
     );
     await controller.init(loadPreferences: false);
     await controller.updateSettings(
@@ -277,7 +279,6 @@ void main() {
       ),
     );
 
-    // 1. Re-recording with existingItemId preserves prior fields & deletes old audio1
     final reQueued = await controller.enqueuePendingAudio(
       zoneId: zone.id,
       barcode: original.barcode,
@@ -290,13 +291,11 @@ void main() {
     expect(await audio1.exists(), isFalse);
     expect(await audio2.exists(), isTrue);
 
-    // 2. Retranscribing overwrites stale wrong cost (99999 -> null)
     final reParsed = await controller.retranscribeSingleItem(reQueued);
     expect(reParsed.name, 'شاي');
     expect(reParsed.rawPrice, 18000);
     expect(reParsed.rawCost, isNull);
 
-    // 3. Deleting item also removes audio2 from disk
     await controller.deleteItem(reParsed.id);
     expect(await audio2.exists(), isFalse);
 

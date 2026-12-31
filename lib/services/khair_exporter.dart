@@ -17,9 +17,61 @@ class KhairExportResult {
   });
 }
 
+class ExportFilterSummary {
+  final int exportableCount;
+  final int excludedZeroQuantityCount;
+  final int excludedInvalidPriceOrNameCount;
+
+  const ExportFilterSummary({
+    required this.exportableCount,
+    required this.excludedZeroQuantityCount,
+    required this.excludedInvalidPriceOrNameCount,
+  });
+
+  int get totalExcludedSaved =>
+      excludedZeroQuantityCount + excludedInvalidPriceOrNameCount;
+}
+
+class UnitConflictException implements Exception {
+  final Set<String> barcodes;
+  const UnitConflictException(this.barcodes);
+
+  @override
+  String toString() =>
+      'باركود مجرود بالكيلو وبالقطعة معاً: ${barcodes.join('، ')}';
+}
+
 class KhairExporter {
   static const int schemaVersion = 4;
   static const String appId = 'khair-al-sham';
+
+  ExportFilterSummary inspectExportable(
+    List<StocktakeItem> items, {
+    bool savedOnly = true,
+  }) {
+    var exportableCount = 0;
+    var zeroQtyCount = 0;
+    var invalidPriceOrNameCount = 0;
+
+    for (final item in items) {
+      if (savedOnly && item.status != StocktakeItemStatus.saved) continue;
+      if (item.name.trim().isEmpty ||
+          item.rawPrice == null ||
+          item.rawPrice! <= 0) {
+        invalidPriceOrNameCount++;
+      } else if (item.quantity <= 0) {
+        zeroQtyCount++;
+      } else {
+        exportableCount++;
+      }
+    }
+
+    return ExportFilterSummary(
+      exportableCount: exportableCount,
+      excludedZeroQuantityCount: zeroQtyCount,
+      excludedInvalidPriceOrNameCount: invalidPriceOrNameCount,
+    );
+  }
 
   List<StocktakeItem> filterExportable(
     List<StocktakeItem> items, {
@@ -36,6 +88,19 @@ class KhairExporter {
     }).toList();
   }
 
+  Set<String> findUnitConflicts(List<StocktakeItem> exportable) {
+    final unitsByBarcode = <String, Set<String>>{};
+    for (final item in exportable) {
+      final barcode = item.barcode.trim();
+      if (barcode.isEmpty) continue;
+      unitsByBarcode.putIfAbsent(barcode, () => {}).add(item.unit);
+    }
+    return {
+      for (final entry in unitsByBarcode.entries)
+        if (entry.value.length > 1) entry.key,
+    };
+  }
+
   Map<String, dynamic> buildExportMap({
     required List<StocktakeItem> items,
     required double exchangeRate,
@@ -45,6 +110,11 @@ class KhairExporter {
   }) {
     final now = (exportedAt ?? DateTime.now()).toUtc();
     final exportable = filterExportable(items, savedOnly: savedOnly);
+
+    if (mergeDuplicateBarcodes) {
+      final conflicts = findUnitConflicts(exportable);
+      if (conflicts.isNotEmpty) throw UnitConflictException(conflicts);
+    }
 
     final List<StocktakeItem> normalizedItems;
     if (mergeDuplicateBarcodes) {

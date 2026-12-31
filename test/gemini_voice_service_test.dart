@@ -7,13 +7,16 @@ import 'package:http/testing.dart';
 import 'package:khair_voice_stocktake/services/gemini_voice_service.dart';
 
 void main() {
-  group('GeminiVoiceService - Response Parsing, Retry & Fallback', () {
-    test('Parses valid JSON response from Gemini Flash API', () async {
+  group('GeminiVoiceService - Response Parsing, Security Header, Retry & Fallback', () {
+    test('Parses valid JSON response and sends API key in x-goog-api-key header', () async {
       final client = MockClient((request) async {
         expect(
           request.url.toString(),
-          contains('gemini-3.5-flash:generateContent'),
+          contains('gemini-3.6-flash:generateContent'),
         );
+        expect(request.url.queryParameters.containsKey('key'), isFalse);
+        expect(request.headers['x-goog-api-key'], 'demo-key');
+
         final body = jsonDecode(request.body) as Map<String, dynamic>;
         expect(body['generationConfig']['responseMimeType'], 'application/json');
         expect(body['generationConfig']['temperature'], 0.0);
@@ -68,6 +71,13 @@ void main() {
       expect(res.missingFields, isEmpty);
     });
 
+    test('Migrates retired gemini-3.5-flash to gemini-3.6-flash', () {
+      expect(
+        GeminiVoiceService.migrateModel('gemini-3.5-flash'),
+        'gemini-3.6-flash',
+      );
+    });
+
     test('Retries automatically on HTTP 503 high demand and succeeds', () async {
       int attempts = 0;
       final client = MockClient((request) async {
@@ -119,7 +129,7 @@ void main() {
       final res = await service.transcribeAndParseBytes(
         audioBytes: [1, 2, 3],
         apiKey: 'demo-key',
-        model: 'gemini-3.5-flash',
+        model: 'gemini-3.6-flash',
         fallbackModel: 'gemini-3.5-flash-lite',
       );
 
@@ -131,8 +141,8 @@ void main() {
       final calledModels = <String>[];
       final client = MockClient((request) async {
         final url = request.url.toString();
-        if (url.contains('gemini-3.5-flash:generateContent')) {
-          calledModels.add('gemini-3.5-flash');
+        if (url.contains('gemini-3.6-flash:generateContent')) {
+          calledModels.add('gemini-3.6-flash');
           return http.Response(
             jsonEncode({
               'error': {'message': 'High demand, please try again later'},
@@ -180,13 +190,13 @@ void main() {
       final res = await service.transcribeAndParseBytes(
         audioBytes: [1, 2, 3],
         apiKey: 'demo-key',
-        model: 'gemini-3.5-flash',
+        model: 'gemini-3.6-flash',
         fallbackModel: 'gemini-3.5-flash-lite',
       );
 
       expect(calledModels, [
-        'gemini-3.5-flash',
-        'gemini-3.5-flash',
+        'gemini-3.6-flash',
+        'gemini-3.6-flash',
         'gemini-3.5-flash-lite',
       ]);
       expect(res.name, 'حليب 1 لتر');
@@ -238,6 +248,7 @@ void main() {
         throwsA(
           isA<GeminiVoiceException>()
               .having((e) => e.statusCode, 'statusCode', 401)
+              .having((e) => e.isAuthError, 'isAuthError', true)
               .having((e) => e.isNetworkError, 'isNetworkError', false),
         ),
       );

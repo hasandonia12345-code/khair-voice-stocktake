@@ -7,7 +7,7 @@ import 'package:khair_voice_stocktake/services/groq_voice_service.dart';
 
 void main() {
   group('GroqVoiceService - Whisper + LLM & Local Parser Pipeline', () {
-    test('Transcribes audio via Whisper then extracts strict JSON via Llama',
+    test('Transcribes audio via Whisper then extracts strict JSON via default LLM',
         () async {
       final calledPaths = <String>[];
       final client = MockClient((request) async {
@@ -27,7 +27,7 @@ void main() {
 
         if (request.url.path.endsWith('/chat/completions')) {
           final body = jsonDecode(request.body) as Map<String, dynamic>;
-          expect(body['model'], 'llama-3.3-70b-versatile');
+          expect(body['model'], GroqVoiceService.defaultLlmModel);
           expect(body['temperature'], 0.0);
           expect(body['response_format'], {'type': 'json_object'});
 
@@ -115,7 +115,7 @@ void main() {
       expect(result.costCurrency, 'usd');
     });
 
-    test('Falls back gracefully to LocalArabicParser if Groq LLM fails',
+    test('Falls back gracefully to LocalArabicParser with warning if Groq LLM fails',
         () async {
       final client = MockClient((request) async {
         if (request.url.path.endsWith('/audio/transcriptions')) {
@@ -148,6 +148,7 @@ void main() {
       expect(result.price, 25000);
       expect(result.cost, 20000);
       expect(result.transcript, contains('بسكويت أولكر'));
+      expect(result.warning, isNotNull);
     });
 
     test('Retries Whisper automatically on HTTP 503 and succeeds', () async {

@@ -1,21 +1,11 @@
 # جرد خير الشام الصوتي (Khair Al-Sham Voice Stocktake)
 
 تطبيق **Flutter Android** مستقل ومصمّم للعمل **أوفلاين أولاً (Offline-First)** باللغة العربية بالكامل (`RTL`) لجرد السوبرماركت والمستودعات بأعلى سرعة وأقل أخطاء، عبر دمج:
-- **مسح الباركود السريع** بالكاميرا (`mobile_scanner` / Google ML Kit) أو بقارئ الباركود الخارجي **USB / Bluetooth HID**.
-- **التسجيل الصوتي بيد واحدة (Push-to-Talk)** مع مؤشر موجة صوتية وخاصية السحب للإلغاء.
-- **المحرك الهجين الذكي:** تفريغ فوري عبر **Gemini Flash API**، وطابور أوفلاين (`SQLite`) عند انقطاع الإنترنت، بالإضافة إلى محلّل عربي/سوري محلي احتياطي.
-- **تصدير مباشر متوافق 100% مع تطبيق «خير الشام» (`schemaVersion: 4`)** مع دمج الباركود المكرر بين الأقسام واحترام قواعد العملة (`ل.س` الثابت مقابل `$`).
-
----
-
-## هيكلة المشروع
-- `lib/models/` — النماذج (`zone.dart`, `stocktake_item.dart`, `parsed_voice_result.dart`)
-- `lib/data/` — قاعدة البيانات المحلية (`stocktake_db.dart` عبر SQLite)
-- `lib/services/` — خدمات الذكاء الاصطناعي والصوت والباركود والتصدير (`gemini_voice_service.dart`, `local_arabic_parser.dart`, `audio_recorder_service.dart`, `beep_service.dart`, `khair_exporter.dart`)
-- `lib/state/` — إدارة الحالة والطابور (`stocktake_controller.dart`)
-- `lib/screens/` — الشاشات (`zones_screen.dart`, `scan_screen.dart`, `audio_queue_screen.dart`, `settings_screen.dart`)
-- `test/` — اختبارات وحدات شاملة للمحلّل العربي، قواعد العملات والتصدير، الطابور الأوفلاين، واستجابة Gemini API
-- `.github/workflows/build-apk.yml` — بناء APK تلقائياً عبر GitHub Actions
+- **مسح الباركود السريع** بالكاميرا (`mobile_scanner` / Google ML Kit مع دعم EAN-13, EAN-8, UPC-A, UPC-E, Code 128, ITF, QR) أو بقارئ الباركود الخارجي **USB / Bluetooth HID** أو زر «بدون باركود» (`INT-000001`).
+- **التسجيل الصوتي بيد واحدة (Push-to-Talk)** مع حماية من النقرات القصيرة (<0.7 ثانية)، حد أقصى 60 ثانية مع حفظ تلقائي، ومؤشر موجة صوتية وخاصية السحب للإلغاء.
+- **المحرك الهجين الذكي:** تفريغ فوري أو بالخلفية عبر **Groq (`whisper-large-v3` + `openai/gpt-oss-120b`)** أو **Gemini (`gemini-3.6-flash` + `gemini-3.5-flash-lite`)** مع تفريغ تلقائي عند عودة الإنترنت ومحلّل عربي/سوري محلي احتياطي.
+- **كتالوج خير الشام + النسخ الاحتياطي (ZIP):** استيراد مواد «خير الشام» للتعبئة الفورية عند المسح، ونسخ احتياطي كامل (تلقائي كل 50 مادة ويدوي) مع الاستعادة الآمنة.
+- **تصدير مباشر متوافق 100% مع تطبيق «خير الشام» (`schemaVersion: 4`)** مع حماية من تعارض الوحدات (كيلو/قطعة) وتنبيه للقيم المشكوك فيها.
 
 ---
 
@@ -26,5 +16,21 @@ flutter analyze
 flutter test
 flutter build apk --release
 ```
-ستجد ملف التطبيق الجاهز للتثبيت في المسار:
-`build/app/outputs/flutter-apk/app-release.apk`
+
+---
+
+## إعداد التوقيع الثابت للـ APK على GitHub Actions (لتثبيت التحديثات دون مسح بيانات الجرد)
+لتمكين تحديث التطبيق مباشرة فوق النسخة السابقة دون إلغاء التثبيت:
+
+1. أنشئ مفتاح التوقيع مرة واحدة على جهازك واحتفظ بنسخة آمنة منه خارج GitHub:
+```bash
+keytool -genkeypair -v -keystore upload-keystore.jks -alias upload -keyalg RSA -keysize 2048 -validity 10000
+base64 -w0 upload-keystore.jks
+```
+2. في مستودع GitHub افتح **Settings → Secrets and variables → Actions → New repository secret** وأضف الأسرار الأربعة التالية:
+   - `KEYSTORE_BASE64`: ناتج أمر `base64 -w0 upload-keystore.jks`
+   - `KEYSTORE_PASSWORD`: كلمة مرور ملف الـ Keystore
+   - `KEY_ALIAS`: `upload`
+   - `KEY_PASSWORD`: كلمة مرور المفتاح
+
+*(تنبيه: عند أول تثبيت بعد إضافة المفتاح الثابت، صدّر الجرد أو خذ نسخة احتياطية ZIP أولاً ثم احذف النسخة التجريبية القديمة وثبّت النسخة الموقّعة؛ بعدها ستتحدّث كل الإصدارات المستقبلية مباشرة فوق التطبيق مع بقاء كافة البيانات).*

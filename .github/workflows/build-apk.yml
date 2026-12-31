@@ -4,6 +4,11 @@ on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
+    inputs:
+      require_release_signing:
+        description: 'Fail build if persistent keystore secrets are missing'
+        required: false
+        default: 'false'
 
 jobs:
   build-android-apk:
@@ -36,14 +41,15 @@ jobs:
           rm -rf android/app/src/main/kotlin/com/khairalsham/khair_voice_stocktake \
                  android/app/src/main/java/com/khairalsham/khair_voice_stocktake
           sed -i 's/com\.khairalsham\.khair_voice_stocktake/com.khairalsham.stocktake/g' android/app/build.gradle.kts
-          sed -i 's/minSdk = flutter\.minSdkVersion/minSdk = maxOf(23, flutter.minSdkVersion)/g' android/app/build.gradle.kts
+          sed -i 's/minSdk = flutter\.minSdkVersion/minSdk = maxOf(24, flutter.minSdkVersion)/g' android/app/build.gradle.kts
 
-      - name: Configure persistent release keystore (optional via GitHub Secrets)
+      - name: Configure persistent release keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          REQUIRE_RELEASE_SIGNING: ${{ github.event.inputs.require_release_signing || 'false' }}
         run: |
           if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
             echo "Configuring persistent release signing keystore..."
@@ -78,7 +84,11 @@ jobs:
           p.write_text(txt, encoding="utf-8")
           '
           else
-            echo "No release keystore secrets configured; using default debug signing."
+            if [ "$REQUIRE_RELEASE_SIGNING" = "true" ]; then
+              echo "::error::Missing persistent signing secrets (KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD). See README.md."
+              exit 1
+            fi
+            echo "::warning::Release keystore secrets are not set yet. Building with ephemeral debug signing; see README.md to enable seamless in-place updates."
           fi
 
       - name: Install dependencies
@@ -91,7 +101,7 @@ jobs:
         run: flutter test
 
       - name: Build Release APK
-        run: flutter build apk --release
+        run: flutter build apk --release --build-number=${{ github.run_number }}
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4

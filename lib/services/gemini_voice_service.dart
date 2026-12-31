@@ -10,11 +10,13 @@ class GeminiVoiceException implements Exception {
   final String message;
   final bool isNetworkError;
   final int? statusCode;
+  final Duration? retryAfter;
 
   const GeminiVoiceException(
     this.message, {
     this.isNetworkError = false,
     this.statusCode,
+    this.retryAfter,
   });
 
   bool get isOverloadOrRateLimit =>
@@ -24,14 +26,28 @@ class GeminiVoiceException implements Exception {
       statusCode == 503 ||
       statusCode == 504;
 
+  bool get isAuthError => statusCode == 401 || statusCode == 403;
+
   @override
   String toString() => 'GeminiVoiceException: $message';
 }
 
 class GeminiVoiceService {
-  static const String defaultModel = 'gemini-3.5-flash';
+  static const String defaultModel = 'gemini-3.6-flash';
   static const String defaultFallbackModel = 'gemini-3.5-flash-lite';
-  static const String defaultEndpoint = 'https://generativelanguage.googleapis.com';
+  static const String defaultEndpoint =
+      'https://generativelanguage.googleapis.com';
+
+  static const Map<String, String> retiredModels = {
+    'gemini-2.5-flash': defaultFallbackModel,
+    'gemini-3.5-flash': defaultModel,
+  };
+
+  static String migrateModel(String model) {
+    final trimmed = model.trim();
+    if (trimmed.isEmpty) return defaultModel;
+    return retiredModels[trimmed] ?? trimmed;
+  }
 
   static const String systemPrompt = '''
 أنت خبير تفريغ صوتي وجرد سوبرماركت باللهجة السورية والشامية والعربية.
@@ -57,6 +73,7 @@ class GeminiVoiceService {
      * "ميتين" أو "مئتين" = 200، "تلت مية" = 300، "أربع مية" = 400، "خمس مية" = 500.
      * "مية ألف" = 100000، "مية وعشرين ألف" = 120000، "مية وخمسين ألف" = 150000.
      * "28 ألف" = 28000، "ألفين ونص" = 2500، "تلاتة ونص" مع ليرة/ألف = 3500.
+     * "مليون" = 1000000، "مليون ونص" = 1500000، "مليون وميتين ألف" = 1200000.
      * "سبعة" = 7، "سبعة آلاف" = 7000، "تسعة" = 9، "ستة" = 6، "خمسة" = 5.
      * "دولار ونص" = 1.5 مع عملة "usd"، "دولارين" = 2 مع عملة "usd"، "دولارين ونص" = 2.5 مع عملة "usd".
      * "دزينة" = 12، "دزينتين" = 24، "نص دزينة" = 6.
@@ -66,7 +83,7 @@ class GeminiVoiceService {
 3. ميّز بدقة بين:
    - سعر البيع (price): عند ذكر كلمات مثل (سعر البيع، سعر المبيع، السعر، سعر، مبيع، بيع، بـ، مفرق، يباع).
    - سعر التكلفة (cost): عند ذكر كلمات مثل (سعر التكلفة، التكلفة، تكلفة، سعر الجملة، الجملة، جملة، سعر الشراء، الشراء، شراء، مشتراه، راس مال، علينا، كلفته). لا تضع عبارة سعر التكلفة أو التصنيف داخل حقل name أبداً.
-4. حدّد unit كـ "kg" إذا كانت المادة تُجرد بالكيلو أو الكيلوغرام بدون ذكر عدد قطع/عبوات (مثل: "حليب 10 كيلوغرام" ← quantity: 10، unit: "kg"، name: "حليب")، وإلا "piece".
+4. حدّد unit كـ "kg" إذا كانت المادة تُجرد بالكيلو أو الكيلوغرام بدون ذكر عدد قطع/عبوات (مثل: "حليب 10 كيلوغرام" ← quantity: 10، unit: "kg"، name: "حليب"، و"جبنة 2 كيلو ونص" ← quantity: 2.5، unit: "kg")، وإلا "piece".
 5. إذا ذكر الموظف تصنيفاً صريحاً (مثل: "تصنيف غذائيات") فاعتمد التصنيف المذكور حرفياً في حقل category واحذفه من name؛ وإلا استنتج تصنيفاً مناسباً (غذائيات، مشروبات، زيوت وسمنة، معلبات، منظفات، ألبان وأجبان، سكاكر وشوكولا، حبوب وبقوليات، معكرونة وأرز، بهارات وتوابل، مخبوزات، عناية شخصية، عام).
 6. إذا لم يُذكر أي حقل في الصوت (مثل التكلفة أو السعر أو الكمية)، أرجع قيمته null وأضف اسم الحقل إلى missingFields ولا تخترع أي رقم أبداً.
 ''';
@@ -168,7 +185,7 @@ class GeminiVoiceService {
     String? fallbackModel,
     String endpoint = defaultEndpoint,
   }) async {
-    final primaryModel = model.trim().isEmpty ? defaultModel : model.trim();
+    final primaryModel = migrateModel(model);
     final secondaryModel = (fallbackModel ?? '').trim();
 
     try {
@@ -220,9 +237,12 @@ class GeminiVoiceService {
         if (!shouldRetry) {
           rethrow;
         }
-        final delayMs = initialRetryDelay.inMilliseconds * (1 << attempt);
-        if (delayMs > 0) {
-          await Future<void>.delayed(Duration(milliseconds: delayMs));
+        final fallbackDelay = Duration(
+          milliseconds: initialRetryDelay.inMilliseconds * (1 << attempt),
+        );
+        final delay = e.retryAfter ?? fallbackDelay;
+        if (delay > Duration.zero) {
+          await Future<void>.delayed(delay);
         }
       }
     }
@@ -238,9 +258,7 @@ class GeminiVoiceService {
     final base = endpoint.trim().isEmpty
         ? defaultEndpoint
         : endpoint.trim().replaceAll(RegExp(r'/+$'), '');
-    final uri = Uri.parse(
-      '$base/v1beta/models/$model:generateContent?key=${Uri.encodeQueryComponent(apiKey.trim())}',
-    );
+    final uri = Uri.parse('$base/v1beta/models/$model:generateContent');
 
     final payload = {
       'systemInstruction': {
@@ -277,13 +295,21 @@ class GeminiVoiceService {
       response = await _client
           .post(
             uri,
-            headers: const {'Content-Type': 'application/json'},
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': apiKey.trim(),
+            },
             body: jsonEncode(payload),
           )
           .timeout(timeout);
     } on SocketException {
       throw const GeminiVoiceException(
         'لا يوجد اتصال بالإنترنت حالياً.',
+        isNetworkError: true,
+      );
+    } on IOException catch (e) {
+      throw GeminiVoiceException(
+        'تعذّر إنشاء اتصال آمن بالخادم: $e',
         isNetworkError: true,
       );
     } on TimeoutException {
@@ -312,10 +338,20 @@ class GeminiVoiceService {
         isNetworkError:
             response.statusCode >= 500 || response.statusCode == 429,
         statusCode: response.statusCode,
+        retryAfter: _parseRetryAfter(response.headers['retry-after']),
       );
     }
 
     return parseGeminiResponseBody(response.body);
+  }
+
+  static Duration? _parseRetryAfter(String? header) {
+    if (header == null || header.trim().isEmpty) return null;
+    final secs = int.tryParse(header.trim());
+    if (secs != null && secs > 0) {
+      return Duration(seconds: secs.clamp(1, 300));
+    }
+    return null;
   }
 
   ParsedVoiceResult parseGeminiResponseBody(String responseBody) {

@@ -24,7 +24,8 @@ class _AudioQueueScreenState extends State<AudioQueueScreen> {
   @override
   void initState() {
     super.initState();
-    _audioCompleteSub = widget.controller.beepService.onAudioComplete.listen((_) {
+    _audioCompleteSub =
+        widget.controller.beepService.onAudioComplete.listen((_) {
       if (mounted && _playingItemId != null) {
         setState(() => _playingItemId = null);
       }
@@ -75,13 +76,16 @@ class _AudioQueueScreenState extends State<AudioQueueScreen> {
     );
   }
 
-  Future<void> _confirmSaveAllReady(int count) async {
+  Future<void> _confirmSaveAllReady(int count, int flaggedCount) async {
+    final note = flaggedCount > 0
+        ? '\n(ملاحظة: يوجد $flaggedCount مادة عليها تنبيهات ستبقى للمراجعة الفردية).'
+        : '';
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('اعتماد وحفظ الكل'),
         content: Text(
-          'هل تريد اعتماد وإضافة جميع المواد الجاهزة والمكتملة ($count مادة) إلى الجرد النهائي دفعة واحدة؟',
+          'هل تريد اعتماد وإضافة جميع المواد الجاهزة والخالية من التنبيهات ($count مادة) إلى الجرد النهائي دفعة واحدة؟$note',
         ),
         actions: [
           TextButton(
@@ -184,7 +188,32 @@ class _AudioQueueScreenState extends State<AudioQueueScreen> {
         await widget.controller.beepService.stopRecordedAudio();
         if (mounted) setState(() => _playingItemId = null);
       }
-      await widget.controller.deleteItem(item.id);
+      final deleted = await widget.controller.deleteItem(
+        item.id,
+        deleteAudioFileNow: false,
+      );
+      if (!mounted || deleted == null) return;
+      var undone = false;
+      final snack = ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          duration: const Duration(seconds: 5),
+          content: Text('تم حذف التسجيل (${deleted.barcode})'),
+          action: SnackBarAction(
+            label: 'تراجع',
+            onPressed: () {
+              undone = true;
+              unawaited(widget.controller.restoreDeletedItem(deleted));
+            },
+          ),
+        ),
+      );
+      unawaited(
+        snack.closed.then((_) {
+          if (!undone) {
+            return widget.controller.finalizeAudioDeletion(deleted.audioPath);
+          }
+        }),
+      );
     }
   }
 
@@ -216,13 +245,19 @@ class _AudioQueueScreenState extends State<AudioQueueScreen> {
         final queue = widget.controller.queueItems;
         final pendingCount = widget.controller.pendingAudioCount;
         final parsedCount = widget.controller.parsedReadyCount;
-        final readyCompleteCount = queue
-            .where(
-              (i) =>
-                  i.status == StocktakeItemStatus.parsed &&
-                  i.isCompleteForAutoSave,
-            )
-            .length;
+
+        var readyCleanCount = 0;
+        var flaggedParsedCount = 0;
+        for (final i in queue) {
+          if (i.status != StocktakeItemStatus.parsed) continue;
+          final warnings = widget.controller.validateItem(i);
+          if (i.isCompleteForAutoSave && warnings.isEmpty) {
+            readyCleanCount++;
+          } else if (warnings.isNotEmpty) {
+            flaggedParsedCount++;
+          }
+        }
+
         final isProcessing = widget.controller.isProcessingQueue;
         final isBgUploading = widget.controller.isBackgroundUploading;
         final progress = widget.controller.queueTotalCount == 0
@@ -230,7 +265,6 @@ class _AudioQueueScreenState extends State<AudioQueueScreen> {
             : widget.controller.queueProcessedCount /
                 widget.controller.queueTotalCount;
 
-        // Show parsed items ready for review first, then pending_audio items
         final sortedQueue = [
           ...queue.where((i) => i.status == StocktakeItemStatus.parsed),
           ...queue.where((i) => i.status == StocktakeItemStatus.pendingAudio),
@@ -298,30 +332,40 @@ class _AudioQueueScreenState extends State<AudioQueueScreen> {
                       ),
                     ],
                     if (widget.controller.lastBackgroundError != null &&
-                        pendingCount > 0 &&
                         !isBgUploading) ...[
                       const SizedBox(height: 8),
-                      Text(
-                        'آخر خطأ بالخلفية: ${widget.controller.lastBackgroundError}',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: Colors.red.shade700,
+                      Container(
+                        padding: const EdgeInsets.all(8),
+                        decoration: BoxDecoration(
+                          color: Colors.red.shade50,
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Text(
+                          'تنبيه التفريغ: ${widget.controller.lastBackgroundError}',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: Colors.red.shade800,
+                          ),
                         ),
                       ),
                     ],
-                    if (readyCompleteCount > 0) ...[
+                    if (readyCleanCount > 0) ...[
                       const SizedBox(height: 10),
-                      FilledButton.icon(
-                        style: FilledButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(vertical: 13),
-                          backgroundColor: Colors.green.shade700,
-                        ),
-                        onPressed: () =>
-                            _confirmSaveAllReady(readyCompleteCount),
-                        icon: const Icon(Icons.done_all_rounded),
-                        label: Text(
-                          'اعتماد وحفظ كل الجاهز ($readyCompleteCount)',
-                          style: const TextStyle(fontWeight: FontWeight.bold),
+                      SizedBox(
+                        height: 52,
+                        child: FilledButton.icon(
+                          style: FilledButton.styleFrom(
+                            backgroundColor: Colors.green.shade700,
+                          ),
+                          onPressed: () => _confirmSaveAllReady(
+                            readyCleanCount,
+                            flaggedParsedCount,
+                          ),
+                          icon: const Icon(Icons.done_all_rounded),
+                          label: Text(
+                            'اعتماد وحفظ كل الجاهز ($readyCleanCount)',
+                            style: const TextStyle(fontWeight: FontWeight.bold),
+                          ),
                         ),
                       ),
                     ],
@@ -371,6 +415,9 @@ class _AudioQueueScreenState extends State<AudioQueueScreen> {
                           final profit = item.expectedUnitProfitSyp(
                             widget.controller.exchangeRate,
                           );
+                          final warnings = isPending
+                              ? const []
+                              : widget.controller.validateItem(item);
 
                           return Card(
                             elevation: 1,
@@ -379,10 +426,11 @@ class _AudioQueueScreenState extends State<AudioQueueScreen> {
                               side: BorderSide(
                                 color: isPending
                                     ? Colors.amber.shade400
-                                    : (item.isCompleteForAutoSave
-                                        ? Colors.green.shade400
-                                        : Colors.orange.shade400),
-                                width: 1.3,
+                                    : (warnings.isNotEmpty ||
+                                            !item.isCompleteForAutoSave
+                                        ? Colors.orange.shade500
+                                        : Colors.green.shade400),
+                                width: 1.4,
                               ),
                             ),
                             child: Padding(
@@ -478,7 +526,7 @@ class _AudioQueueScreenState extends State<AudioQueueScreen> {
                                       children: [
                                         _InfoPill(
                                           text:
-                                              'الكمية: ${_fmtNum(item.quantity)} ${item.unit == 'kg' ? 'كيلو' : 'قطعة'}',
+                                              'الكمية: ${_fmtNum(item.effectiveQuantity)} ${item.unit == 'kg' ? 'كيلو' : 'قطعة'}',
                                         ),
                                         _InfoPill(
                                           text: item.rawPrice != null
@@ -497,9 +545,39 @@ class _AudioQueueScreenState extends State<AudioQueueScreen> {
                                             text:
                                                 'الربح: ${_fmtNum(profit)} ل.س',
                                             highlightSuccess: profit >= 0,
+                                            highlightWarning: profit < 0,
                                           ),
                                       ],
                                     ),
+                                    if (warnings.isNotEmpty) ...[
+                                      const SizedBox(height: 6),
+                                      ...warnings.map(
+                                        (w) => Padding(
+                                          padding: const EdgeInsets.only(top: 2),
+                                          child: Row(
+                                            children: [
+                                              Icon(
+                                                Icons.warning_amber_rounded,
+                                                size: 15,
+                                                color: Colors.orange.shade900,
+                                              ),
+                                              const SizedBox(width: 4),
+                                              Expanded(
+                                                child: Text(
+                                                  w.message,
+                                                  style: TextStyle(
+                                                    fontSize: 12,
+                                                    fontWeight: FontWeight.w600,
+                                                    color:
+                                                        Colors.orange.shade900,
+                                                  ),
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ),
+                                    ],
                                     if (item.transcript != null &&
                                         item.transcript!.isNotEmpty) ...[
                                       const SizedBox(height: 6),
@@ -526,7 +604,11 @@ class _AudioQueueScreenState extends State<AudioQueueScreen> {
                                               Icons.check_rounded,
                                               size: 18,
                                             ),
-                                            label: const Text('حفظ سريع'),
+                                            label: Text(
+                                              warnings.isEmpty
+                                                  ? 'حفظ سريع'
+                                                  : 'اعتماد رغم التنبيه',
+                                            ),
                                           ),
                                         ),
                                         const SizedBox(width: 8),
@@ -593,18 +675,22 @@ class _EditQueueItemSheetState extends State<_EditQueueItemSheet> {
   late String _costCurrency;
   late String _unit;
   late bool _playing;
+  String? _qtyError;
+  String? _priceError;
 
   @override
   void initState() {
     super.initState();
     final item = widget.item;
     _nameCtrl = TextEditingController(text: item.name);
-    _qtyCtrl = TextEditingController(text: _fmtNum(item.quantity));
+    _qtyCtrl = TextEditingController(
+      text: formatEditableNumber(item.effectiveQuantity),
+    );
     _priceCtrl = TextEditingController(
-      text: item.rawPrice == null ? '' : _fmtNum(item.rawPrice!),
+      text: item.rawPrice == null ? '' : formatEditableNumber(item.rawPrice!),
     );
     _costCtrl = TextEditingController(
-      text: item.rawCost == null ? '' : _fmtNum(item.rawCost!),
+      text: item.rawCost == null ? '' : formatEditableNumber(item.rawCost!),
     );
     _categoryCtrl = TextEditingController(text: item.category);
     _priceCurrency = item.priceCurrency;
@@ -621,11 +707,6 @@ class _EditQueueItemSheetState extends State<_EditQueueItemSheet> {
     _costCtrl.dispose();
     _categoryCtrl.dispose();
     super.dispose();
-  }
-
-  static String _fmtNum(double v) {
-    if (v == v.roundToDouble()) return v.round().toString();
-    return v.toStringAsFixed(2);
   }
 
   @override
@@ -697,12 +778,14 @@ class _EditQueueItemSheetState extends State<_EditQueueItemSheet> {
                 Expanded(
                   child: TextField(
                     controller: _qtyCtrl,
+                    onChanged: (_) => setState(() => _qtyError = null),
                     keyboardType: const TextInputType.numberWithOptions(
                       decimal: true,
                     ),
-                    decoration: const InputDecoration(
+                    decoration: InputDecoration(
                       labelText: 'الكمية',
-                      border: OutlineInputBorder(),
+                      errorText: _qtyError,
+                      border: const OutlineInputBorder(),
                     ),
                   ),
                 ),
@@ -723,12 +806,14 @@ class _EditQueueItemSheetState extends State<_EditQueueItemSheet> {
                 Expanded(
                   child: TextField(
                     controller: _priceCtrl,
+                    onChanged: (_) => setState(() => _priceError = null),
                     keyboardType: const TextInputType.numberWithOptions(
                       decimal: true,
                     ),
-                    decoration: const InputDecoration(
+                    decoration: InputDecoration(
                       labelText: 'سعر المبيع',
-                      border: OutlineInputBorder(),
+                      errorText: _priceError,
+                      border: const OutlineInputBorder(),
                     ),
                   ),
                 ),
@@ -780,44 +865,57 @@ class _EditQueueItemSheetState extends State<_EditQueueItemSheet> {
               ),
             ),
             const SizedBox(height: 14),
-            FilledButton.icon(
-              style: FilledButton.styleFrom(
-                padding: const EdgeInsets.symmetric(vertical: 14),
-              ),
-              onPressed: () {
-                final parsedPrice = parseLocalizedDouble(_priceCtrl.text);
-                if (_nameCtrl.text.trim().isEmpty ||
-                    parsedPrice == null ||
-                    parsedPrice <= 0) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      content: Text(
-                        'يرجى إدخال اسم المادة وسعر مبيع صالح قبل الحفظ.',
+            SizedBox(
+              height: 54,
+              child: FilledButton.icon(
+                onPressed: () {
+                  final parsedQty = parseLocalizedDouble(_qtyCtrl.text);
+                  final parsedPrice = parseLocalizedDouble(_priceCtrl.text);
+                  final qtyValid = parsedQty != null && parsedQty >= 0;
+                  final priceValid = parsedPrice != null && parsedPrice > 0;
+                  setState(() {
+                    _qtyError = qtyValid ? null : 'أدخل كمية صالحة (0 أو أكبر)';
+                    _priceError =
+                        priceValid ? null : 'أدخل سعر مبيع أكبر من صفر';
+                  });
+                  if (_nameCtrl.text.trim().isEmpty ||
+                      !qtyValid ||
+                      !priceValid) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text(
+                          'يرجى إدخال اسم المادة وكمية صالحة وسعر مبيع أكبر من صفر.',
+                        ),
                       ),
-                    ),
+                    );
+                    return;
+                  }
+                  final parsedCost = parseLocalizedDouble(_costCtrl.text);
+                  final cleanedMissing = List<String>.from(item.missingFields)
+                    ..remove('name')
+                    ..remove('quantity')
+                    ..remove('price');
+                  if (parsedCost != null) cleanedMissing.remove('cost');
+
+                  final updated = item.copyWith(
+                    name: _nameCtrl.text.trim(),
+                    quantity: parsedQty,
+                    unit: _unit,
+                    rawPrice: parsedPrice,
+                    priceCurrency: _priceCurrency,
+                    rawCost: parsedCost,
+                    clearRawCost: parsedCost == null,
+                    costCurrency: _costCurrency,
+                    category: _categoryCtrl.text.trim().isEmpty
+                        ? 'عام'
+                        : _categoryCtrl.text.trim(),
+                    missingFields: cleanedMissing,
                   );
-                  return;
-                }
-                final parsedQty =
-                    parseLocalizedDouble(_qtyCtrl.text) ?? item.quantity;
-                final parsedCost = parseLocalizedDouble(_costCtrl.text);
-                final updated = item.copyWith(
-                  name: _nameCtrl.text.trim(),
-                  quantity: parsedQty <= 0 ? 1 : parsedQty,
-                  unit: _unit,
-                  rawPrice: parsedPrice,
-                  priceCurrency: _priceCurrency,
-                  rawCost: parsedCost,
-                  clearRawCost: parsedCost == null,
-                  costCurrency: _costCurrency,
-                  category: _categoryCtrl.text.trim().isEmpty
-                      ? 'عام'
-                      : _categoryCtrl.text.trim(),
-                );
-                Navigator.pop(context, updated);
-              },
-              icon: const Icon(Icons.check_circle_rounded),
-              label: const Text('تأكيد وإضافة المادة'),
+                  Navigator.pop(context, updated);
+                },
+                icon: const Icon(Icons.check_circle_rounded),
+                label: const Text('تأكيد وإضافة المادة'),
+              ),
             ),
           ],
         ),

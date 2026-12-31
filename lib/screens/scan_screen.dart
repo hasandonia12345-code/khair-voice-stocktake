@@ -2,46 +2,46 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
 
+import '../models/catalog_product.dart';
 import '../models/stocktake_item.dart';
 import '../models/zone.dart';
 import '../services/audio_recorder_service.dart';
+import '../services/barcode_utils.dart';
+import '../services/id_generator.dart';
 import '../services/number_parser.dart';
 import '../state/stocktake_controller.dart';
+import '../widgets/duplicate_guard_sheet.dart';
 import 'audio_queue_screen.dart';
 
 class ScanScreen extends StatefulWidget {
   final StocktakeController controller;
   final Zone zone;
+  final bool enableCameraByDefault;
 
   const ScanScreen({
     super.key,
     required this.controller,
     required this.zone,
+    this.enableCameraByDefault = true,
   });
 
   @override
   State<ScanScreen> createState() => _ScanScreenState();
 }
 
-class _ScanScreenState extends State<ScanScreen> {
-  final MobileScannerController _scannerController = MobileScannerController(
-    formats: const [
-      BarcodeFormat.ean13,
-      BarcodeFormat.ean8,
-      BarcodeFormat.upcA,
-      BarcodeFormat.code128,
-      BarcodeFormat.qrCode,
-    ],
-    detectionSpeed: DetectionSpeed.normal,
-  );
+class _ScanScreenState extends State<ScanScreen> with WidgetsBindingObserver {
+  static const Duration _minRecordDuration = Duration(milliseconds: 700);
+  static const int _maxRecordSeconds = 60;
 
+  late final MobileScannerController _scannerController;
   final AudioRecorderService _recorder = AudioRecorderService();
   final TextEditingController _hidController = TextEditingController();
   final FocusNode _hidFocusNode = FocusNode();
+  final FocusNode _qtyFocusNode = FocusNode();
   final TextEditingController _searchCtrl = TextEditingController();
 
-  // Review form controllers
   final TextEditingController _nameCtrl = TextEditingController();
   final TextEditingController _qtyCtrl = TextEditingController(text: '1');
   final TextEditingController _priceCtrl = TextEditingController();
@@ -49,16 +49,22 @@ class _ScanScreenState extends State<ScanScreen> {
   final TextEditingController _categoryCtrl = TextEditingController(text: 'عام');
   final TextEditingController _manualVoiceCtrl = TextEditingController();
 
-  bool _cameraEnabled = true;
+  late bool _cameraEnabled;
   bool _torchOn = false;
   double _zoomFactor = 0.0;
 
   StocktakeItem? _activeItem;
+  CatalogProduct? _activeCatalogProduct;
   bool _isEditingPersistedItem = false;
   String _priceCurrency = 'syp';
   String _costCurrency = 'syp';
   String _unit = 'piece';
   Set<String> _extractedFields = {};
+  String? _qtyErrorText;
+  String? _priceErrorText;
+
+  ActiveFormDraft? _recoverableDraft;
+  Timer? _draftDebounceTimer;
 
   bool _isStartingRecord = false;
   bool _stopRequestedBeforeStart = false;
@@ -66,6 +72,7 @@ class _ScanScreenState extends State<ScanScreen> {
   bool _isCancelingSlide = false;
   bool _isProcessingVoice = false;
   bool _isPlayingActiveAudio = false;
+  DateTime? _recordStartedAt;
   Duration _recordDuration = Duration.zero;
   Timer? _recordTimer;
   StreamSubscription<double>? _ampSub;
@@ -83,13 +90,41 @@ class _ScanScreenState extends State<ScanScreen> {
   @override
   void initState() {
     super.initState();
+    _cameraEnabled = widget.enableCameraByDefault;
+    _scannerController = MobileScannerController(
+      formats: const [
+        BarcodeFormat.ean13,
+        BarcodeFormat.ean8,
+        BarcodeFormat.upcA,
+        BarcodeFormat.upcE,
+        BarcodeFormat.code128,
+        BarcodeFormat.itf,
+        BarcodeFormat.qrCode,
+      ],
+      detectionSpeed: DetectionSpeed.normal,
+    );
+
+    WidgetsBinding.instance.addObserver(this);
     widget.controller.addListener(_onControllerUpdated);
-    _audioCompleteSub = widget.controller.beepService.onAudioComplete.listen((_) {
+    _audioCompleteSub =
+        widget.controller.beepService.onAudioComplete.listen((_) {
       if (mounted && _isPlayingActiveAudio) {
         setState(() => _isPlayingActiveAudio = false);
       }
     });
+
+    if (widget.controller.keepScreenAwake) {
+      _setWakelockSafe(true);
+    }
+
     _loadZoneItems();
+    _checkRecoverableDraft();
+  }
+
+  Future<void> _setWakelockSafe(bool enable) async {
+    try {
+      await WakelockPlus.toggle(enable: enable);
+    } catch (_) {}
   }
 
   void _onControllerUpdated() {
@@ -99,8 +134,23 @@ class _ScanScreenState extends State<ScanScreen> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive) {
+      if (_isRecording) {
+        unawaited(_finishPttRecording(cancelled: false, forceSave: true));
+      }
+      if (_activeItem != null) {
+        unawaited(_persistFormDraftNow());
+      }
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     widget.controller.removeListener(_onControllerUpdated);
+    _draftDebounceTimer?.cancel();
     _audioCompleteSub?.cancel();
     widget.controller.beepService.stopRecordedAudio();
     _recordTimer?.cancel();
@@ -109,6 +159,7 @@ class _ScanScreenState extends State<ScanScreen> {
     _scannerController.dispose();
     _hidController.dispose();
     _hidFocusNode.dispose();
+    _qtyFocusNode.dispose();
     _searchCtrl.dispose();
     _nameCtrl.dispose();
     _qtyCtrl.dispose();
@@ -116,6 +167,7 @@ class _ScanScreenState extends State<ScanScreen> {
     _costCtrl.dispose();
     _categoryCtrl.dispose();
     _manualVoiceCtrl.dispose();
+    _setWakelockSafe(false);
     super.dispose();
   }
 
@@ -126,15 +178,109 @@ class _ScanScreenState extends State<ScanScreen> {
     }
   }
 
+  Future<void> _checkRecoverableDraft() async {
+    final draft = await widget.controller.loadActiveFormDraft(widget.zone.id);
+    if (mounted && draft != null && _activeItem == null) {
+      setState(() => _recoverableDraft = draft);
+    }
+  }
+
+  void _scheduleDraftAutosave() {
+    _draftDebounceTimer?.cancel();
+    if (_activeItem == null) return;
+    _draftDebounceTimer = Timer(const Duration(milliseconds: 500), () {
+      unawaited(_persistFormDraftNow());
+    });
+  }
+
+  Future<void> _persistFormDraftNow() async {
+    final item = _activeItem;
+    if (item == null) return;
+    final draft = ActiveFormDraft(
+      zoneId: widget.zone.id,
+      itemId: item.id,
+      isPersisted: _isEditingPersistedItem,
+      barcode: item.barcode,
+      name: _nameCtrl.text,
+      qtyText: _qtyCtrl.text,
+      unit: _unit,
+      priceText: _priceCtrl.text,
+      priceCurrency: _priceCurrency,
+      costText: _costCtrl.text,
+      costCurrency: _costCurrency,
+      category: _categoryCtrl.text,
+      manualVoiceText: _manualVoiceCtrl.text,
+    );
+    await widget.controller.saveActiveFormDraft(draft);
+  }
+
+  Future<void> _restoreSavedDraft(ActiveFormDraft draft) async {
+    final now = DateTime.now().toUtc();
+    final catalog = await widget.controller.findCatalogByBarcode(draft.barcode);
+    final restoredItem = StocktakeItem(
+      id: draft.itemId,
+      zoneId: draft.zoneId,
+      barcode: draft.barcode,
+      name: draft.name,
+      quantity: parseLocalizedDouble(draft.qtyText) ?? 1,
+      unit: draft.unit,
+      rawPrice: parseLocalizedDouble(draft.priceText),
+      priceCurrency: draft.priceCurrency,
+      rawCost: parseLocalizedDouble(draft.costText),
+      costCurrency: draft.costCurrency,
+      category: draft.category,
+      transcript: draft.manualVoiceText.isEmpty ? null : draft.manualVoiceText,
+      status: StocktakeItemStatus.parsed,
+      createdAt: now,
+      updatedAt: now,
+    );
+    if (!mounted) return;
+    setState(() {
+      _recoverableDraft = null;
+      _activeCatalogProduct = catalog;
+      _activeItem = restoredItem;
+      _isEditingPersistedItem = draft.isPersisted;
+      _nameCtrl.text = draft.name;
+      _qtyCtrl.text = draft.qtyText;
+      _unit = draft.unit;
+      _priceCtrl.text = draft.priceText;
+      _priceCurrency = draft.priceCurrency;
+      _costCtrl.text = draft.costText;
+      _costCurrency = draft.costCurrency;
+      _categoryCtrl.text = draft.category;
+      _manualVoiceCtrl.text = draft.manualVoiceText;
+      _qtyErrorText = null;
+      _priceErrorText = null;
+    });
+  }
+
+  void _refocusHidIfNeeded() {
+    if (!_cameraEnabled && mounted) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && !_cameraEnabled) {
+          _hidFocusNode.requestFocus();
+        }
+      });
+    }
+  }
+
   StocktakeItem _buildDraftFromForm() {
     final existing = _activeItem!;
-    final parsedQty = parseLocalizedDouble(_qtyCtrl.text) ?? 1;
+    final parsedQty = parseLocalizedDouble(_qtyCtrl.text);
+    final isQtyValid = parsedQty != null && parsedQty >= 0;
     final parsedPrice = parseLocalizedDouble(_priceCtrl.text);
     final parsedCost = parseLocalizedDouble(_costCtrl.text);
 
+    final missing = List<String>.from(existing.missingFields);
+    if (!isQtyValid) {
+      if (!missing.contains('quantity')) missing.add('quantity');
+    } else {
+      missing.remove('quantity');
+    }
+
     return existing.copyWith(
       name: _nameCtrl.text.trim(),
-      quantity: parsedQty <= 0 ? 1 : parsedQty,
+      quantity: isQtyValid ? parsedQty : existing.effectiveQuantity,
       unit: _unit,
       rawPrice: parsedPrice,
       clearRawPrice: parsedPrice == null,
@@ -148,6 +294,7 @@ class _ScanScreenState extends State<ScanScreen> {
       transcript: _manualVoiceCtrl.text.trim().isEmpty
           ? existing.transcript
           : _manualVoiceCtrl.text.trim(),
+      missingFields: missing,
       updatedAt: DateTime.now().toUtc(),
     );
   }
@@ -156,16 +303,20 @@ class _ScanScreenState extends State<ScanScreen> {
     StocktakeItem item, {
     Set<String> extracted = const {},
     bool isPersisted = false,
+    CatalogProduct? catalogProduct,
   }) {
     _activeItem = item;
+    _activeCatalogProduct = catalogProduct;
     _isEditingPersistedItem = isPersisted;
     _isPlayingActiveAudio = false;
+    _qtyErrorText = null;
+    _priceErrorText = null;
     _nameCtrl.text = item.name;
-    _qtyCtrl.text = item.quantity == item.quantity.roundToDouble()
-        ? item.quantity.round().toString()
-        : item.quantity.toString();
-    _priceCtrl.text = item.rawPrice == null ? '' : _fmtNum(item.rawPrice!);
-    _costCtrl.text = item.rawCost == null ? '' : _fmtNum(item.rawCost!);
+    _qtyCtrl.text = formatEditableNumber(item.effectiveQuantity);
+    _priceCtrl.text =
+        item.rawPrice == null ? '' : formatEditableNumber(item.rawPrice!);
+    _costCtrl.text =
+        item.rawCost == null ? '' : formatEditableNumber(item.rawCost!);
     _categoryCtrl.text = item.category;
     _manualVoiceCtrl.text = item.transcript ?? '';
     _priceCurrency = item.priceCurrency;
@@ -174,8 +325,101 @@ class _ScanScreenState extends State<ScanScreen> {
     _extractedFields = Set<String>.from(extracted);
   }
 
-  Future<void> _onBarcodeScanned(String rawCode) async {
+  bool _hasUnsavedChanges(StocktakeItem draft) {
+    final original = _activeItem!;
+    return draft.name != original.name ||
+        draft.quantity != original.effectiveQuantity ||
+        draft.unit != original.unit ||
+        draft.rawPrice != original.rawPrice ||
+        draft.priceCurrency != original.priceCurrency ||
+        draft.rawCost != original.rawCost ||
+        draft.costCurrency != original.costCurrency ||
+        draft.category != original.category ||
+        draft.transcript != original.transcript;
+  }
+
+  Future<void> _persistActiveBeforeSwitch() async {
+    if (_activeItem == null) return;
+    final draft = _buildDraftFromForm();
+    final hasChanges = _hasUnsavedChanges(draft);
+    final warnings = widget.controller.validateItem(
+      draft,
+      catalogProduct: _activeCatalogProduct,
+    );
+    final parsedQty = parseLocalizedDouble(_qtyCtrl.text);
+    final qtyValid = parsedQty != null && parsedQty >= 0;
+
+    final canAutoSave = widget.controller.autoSaveOnNextScan &&
+        draft.isCompleteForAutoSave &&
+        qtyValid &&
+        warnings.isEmpty &&
+        (hasChanges || draft.status == StocktakeItemStatus.parsed);
+    if (!canAutoSave && !hasChanges) return;
+
+    await widget.controller.clearActiveFormDraft();
+
+    if (canAutoSave) {
+      final saved = await widget.controller.saveItem(
+        draft,
+        action: 'auto_save',
+      );
+      await widget.controller.beepService.playSaveSuccessBeep();
+      if (!mounted) return;
+      setState(() {
+        _activeItem = null;
+        _activeCatalogProduct = null;
+      });
+      final label = saved.name.isEmpty ? saved.barcode : saved.name;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          duration: const Duration(seconds: 5),
+          content: Text('تم الحفظ التلقائي: $label'),
+          action: SnackBarAction(
+            label: 'تراجع',
+            onPressed: () {
+              unawaited(widget.controller.saveDraftForReview(saved));
+            },
+          ),
+        ),
+      );
+    } else {
+      await widget.controller.saveDraftForReview(draft);
+      if (!mounted) return;
+      setState(() {
+        _activeItem = null;
+        _activeCatalogProduct = null;
+      });
+      final label = draft.name.isEmpty ? draft.barcode : draft.name;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          duration: const Duration(seconds: 2),
+          content: Text(
+            warnings.isNotEmpty
+                ? 'المادة تحتاج مراجعة تنبيهاتها، نُقلت إلى الطابور: $label'
+                : 'المادة ناقصة، نُقلت إلى المراجعة: $label',
+          ),
+        ),
+      );
+    }
+  }
+
+  bool _isSameCodeStillInFrame(String code) {
+    final now = DateTime.now();
+    final isRepeat = _lastScannedCode == code &&
+        _lastScanTime != null &&
+        now.difference(_lastScanTime!) < const Duration(milliseconds: 1600);
+    if (_lastScannedCode == code) _lastScanTime = now;
+    return isRepeat;
+  }
+
+  Future<void> _onBarcodeScanned(
+    String rawCode, {
+    bool fromCamera = false,
+  }) async {
+    if (ModalRoute.of(context)?.isCurrent == false) return;
     final code = rawCode.trim();
+    if (fromCamera && _isSameCodeStillInFrame(code)) return;
+    if (_activeItem?.barcode == code) return;
     if (code.isEmpty ||
         _isScanningBusy ||
         _handlingDuplicate ||
@@ -185,56 +429,46 @@ class _ScanScreenState extends State<ScanScreen> {
       return;
     }
 
-    final now = DateTime.now();
-    if (_lastScannedCode == code &&
-        _lastScanTime != null &&
-        now.difference(_lastScanTime!) < const Duration(milliseconds: 1600)) {
-      return;
-    }
     _lastScannedCode = code;
-    _lastScanTime = now;
+    _lastScanTime = DateTime.now();
 
     _isScanningBusy = true;
     try {
-      // Auto-Save on Next Scan if current item is complete and different barcode
-      if (_activeItem != null &&
-          _activeItem!.barcode != code &&
-          widget.controller.autoSaveOnNextScan) {
-        final draft = _buildDraftFromForm();
-        if (draft.isCompleteForAutoSave) {
-          await widget.controller.saveItem(draft);
-          await widget.controller.beepService.playSaveSuccessBeep();
-          await _loadZoneItems();
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                duration: const Duration(seconds: 1),
-                content: Text('تم الحفظ التلقائي: ${draft.name}'),
-              ),
-            );
-          }
-        }
-      }
+      await _persistActiveBeforeSwitch();
 
-      // Check Duplicate Barcode across ALL zones
       final duplicates = await widget.controller.findByBarcode(code);
       if (duplicates.isNotEmpty) {
+        final inCurrentZone =
+            duplicates.where((d) => d.zoneId == widget.zone.id).toList();
+        final targetDuplicate =
+            inCurrentZone.isNotEmpty ? inCurrentZone.first : duplicates.first;
+
         _handlingDuplicate = true;
         await widget.controller.beepService.playDuplicateBeep();
         if (mounted) {
-          await _showDuplicateGuardDialog(duplicates.first);
+          await _showDuplicateGuardDialog(targetDuplicate);
         }
         _handlingDuplicate = false;
+        _refocusHidIfNeeded();
         return;
       }
 
-      // Reserve new barcode immediately
+      final catalog = await widget.controller.findCatalogByBarcode(code);
+
       await widget.controller.beepService.playNewBarcodeBeep();
       final utcNow = DateTime.now().toUtc();
       final newItem = StocktakeItem(
-        id: 'item_${utcNow.microsecondsSinceEpoch}',
+        id: IdGenerator.next('item'),
         zoneId: widget.zone.id,
         barcode: code,
+        name: catalog?.name ?? '',
+        quantity: 1,
+        unit: catalog?.unit ?? 'piece',
+        rawPrice: (catalog != null && catalog.price > 0) ? catalog.price : null,
+        priceCurrency: catalog?.priceCurrency ?? 'syp',
+        rawCost: catalog?.cost,
+        costCurrency: catalog?.costCurrency ?? 'syp',
+        category: catalog?.category ?? 'عام',
         status: StocktakeItemStatus.parsed,
         createdAt: utcNow,
         updatedAt: utcNow,
@@ -242,48 +476,117 @@ class _ScanScreenState extends State<ScanScreen> {
 
       if (mounted) {
         setState(() {
-          _populateFormFromItem(newItem, isPersisted: false);
+          _recoverableDraft = null;
+          _populateFormFromItem(
+            newItem,
+            isPersisted: false,
+            catalogProduct: catalog,
+            extracted: catalog == null
+                ? const {}
+                : {
+                    'name',
+                    if (catalog.price > 0) 'price',
+                    if (catalog.cost != null) 'cost',
+                  },
+          );
         });
+        if (catalog != null) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) _qtyFocusNode.requestFocus();
+          });
+        }
       }
     } finally {
       _isScanningBusy = false;
     }
   }
 
-  Future<void> _showDuplicateGuardDialog(StocktakeItem existing) async {
-    final zoneName = widget.controller.zoneNameById(existing.zoneId);
+  Future<void> _startItemWithoutBarcode() async {
+    final code = await widget.controller.nextInternalBarcode();
+    await _onBarcodeScanned(code, fromCamera: false);
+  }
 
-    final result = await showModalBottomSheet<_DuplicateActionResult>(
+  Future<void> _showDuplicateGuardDialog(StocktakeItem existing) async {
+    final sourceZoneName = widget.controller.zoneNameById(existing.zoneId);
+
+    final result = await showModalBottomSheet<DuplicateActionResult>(
       context: context,
       isScrollControlled: true,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
       ),
-      builder: (_) => _DuplicateGuardSheet(
+      builder: (_) => DuplicateGuardSheet(
         existing: existing,
-        zoneName: zoneName,
+        sourceZoneName: sourceZoneName,
+        currentZoneId: widget.zone.id,
+        currentZoneName: widget.zone.name,
       ),
     );
 
     if (result == null) return;
 
-    if (result.type == 'inc_1') {
-      await widget.controller.incrementItemQuantity(existing, 1);
-      await widget.controller.beepService.playSaveSuccessBeep();
-      await _loadZoneItems();
-    } else if (result.type == 'inc_custom') {
-      final delta = result.customDelta ?? 0;
-      if (delta > 0) {
-        await widget.controller.incrementItemQuantity(existing, delta);
+    if (result.type == 'add_to_current_zone') {
+      final qty = result.customDelta ?? 1;
+      if (qty > 0) {
+        final created = await widget.controller.addDuplicateToCurrentZone(
+          existing,
+          targetZoneId: widget.zone.id,
+          quantity: qty,
+        );
         await widget.controller.beepService.playSaveSuccessBeep();
         await _loadZoneItems();
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              duration: const Duration(seconds: 5),
+              content: Text(
+                'تمت إضافة ${formatEditableNumber(qty)} إلى قسم «${widget.zone.name}»',
+              ),
+              action: SnackBarAction(
+                label: 'تراجع',
+                onPressed: () {
+                  unawaited(widget.controller.deleteItem(created.id));
+                },
+              ),
+            ),
+          );
+        }
+      }
+    } else if (result.type == 'inc_1' || result.type == 'inc_custom') {
+      final delta = result.type == 'inc_1' ? 1.0 : (result.customDelta ?? 0);
+      if (delta > 0) {
+        await widget.controller.incrementItemQuantity(existing.id, delta);
+        await widget.controller.beepService.playSaveSuccessBeep();
+        await _loadZoneItems();
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              duration: const Duration(seconds: 5),
+              content: Text(
+                'تمت زيادة الكمية بمقدار +${formatEditableNumber(delta)} في «$sourceZoneName»',
+              ),
+              action: SnackBarAction(
+                label: 'تراجع',
+                onPressed: () {
+                  unawaited(
+                    widget.controller
+                        .incrementItemQuantity(existing.id, -delta),
+                  );
+                },
+              ),
+            ),
+          );
+        }
       }
     } else if (result.type == 'edit') {
+      final catalog =
+          await widget.controller.findCatalogByBarcode(existing.barcode);
       if (mounted) {
         setState(() {
           _populateFormFromItem(
             existing,
             isPersisted: true,
+            catalogProduct: catalog,
             extracted: {
               if (existing.name.isNotEmpty) 'name',
               if (existing.rawPrice != null) 'price',
@@ -296,7 +599,6 @@ class _ScanScreenState extends State<ScanScreen> {
     }
   }
 
-  // Push-to-Talk Recording (race-safe & zero audible beep inside audio)
   Future<void> _startPttRecording() async {
     if (_activeItem == null ||
         _isRecording ||
@@ -313,8 +615,19 @@ class _ScanScreenState extends State<ScanScreen> {
       if (mounted) setState(() => _isPlayingActiveAudio = false);
     }
 
-    final path = await _recorder.startRecording();
-    _isStartingRecord = false;
+    final String? path;
+    try {
+      path = await _recorder.startRecording();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('تعذّر تشغيل الميكروفون: $e')),
+        );
+      }
+      return;
+    } finally {
+      _isStartingRecord = false;
+    }
 
     if (path == null) {
       if (mounted) {
@@ -327,28 +640,28 @@ class _ScanScreenState extends State<ScanScreen> {
       return;
     }
 
-    // User released finger before mic finished initializing -> cancel cleanly
     if (!mounted || _stopRequestedBeforeStart) {
       _stopRequestedBeforeStart = false;
       await _recorder.cancelRecording();
       return;
     }
 
-    // Haptic-only cue so no beep tone contaminates the beginning of the recording
     await widget.controller.beepService.playRecordingStartHaptic();
     if (!mounted) return;
     setState(() {
       _isRecording = true;
       _isCancelingSlide = false;
+      _recordStartedAt = DateTime.now();
       _recordDuration = Duration.zero;
     });
 
     _recordTimer?.cancel();
     _recordTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted) {
-        setState(() {
-          _recordDuration += const Duration(seconds: 1);
-        });
+      if (!mounted) return;
+      final next = _recordDuration + const Duration(seconds: 1);
+      setState(() => _recordDuration = next);
+      if (next.inSeconds >= _maxRecordSeconds) {
+        unawaited(_finishPttRecording(cancelled: false, forceSave: true));
       }
     });
 
@@ -363,7 +676,10 @@ class _ScanScreenState extends State<ScanScreen> {
     });
   }
 
-  Future<void> _finishPttRecording({required bool cancelled}) async {
+  Future<void> _finishPttRecording({
+    required bool cancelled,
+    bool forceSave = false,
+  }) async {
     if (_isStartingRecord) {
       _stopRequestedBeforeStart = true;
       return;
@@ -372,6 +688,10 @@ class _ScanScreenState extends State<ScanScreen> {
 
     _recordTimer?.cancel();
     _ampSub?.cancel();
+
+    final elapsed = _recordStartedAt == null
+        ? Duration.zero
+        : DateTime.now().difference(_recordStartedAt!);
 
     if (cancelled) {
       await _recorder.cancelRecording();
@@ -390,8 +710,26 @@ class _ScanScreenState extends State<ScanScreen> {
       return;
     }
 
-    // Keep mic open briefly (300ms) so the last spoken word is never clipped
-    await Future<void>.delayed(const Duration(milliseconds: 300));
+    if (!forceSave && elapsed < _minRecordDuration) {
+      await _recorder.cancelRecording();
+      if (mounted) {
+        setState(() {
+          _isRecording = false;
+          _isCancelingSlide = false;
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            duration: Duration(seconds: 2),
+            content: Text('التسجيل قصير جداً — اضغط واستمر أثناء الكلام.'),
+          ),
+        );
+      }
+      return;
+    }
+
+    if (!forceSave) {
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+    }
     final audioPath = await _recorder.stopRecording();
     if (mounted) {
       setState(() {
@@ -402,7 +740,13 @@ class _ScanScreenState extends State<ScanScreen> {
 
     if (audioPath == null || _activeItem == null) return;
 
-    // Fast fire-and-forget mode: send in background and move to next barcode immediately
+    final typedDraft = _buildDraftFromForm();
+    if (_hasUnsavedChanges(typedDraft)) {
+      await widget.controller.saveDraftForReview(typedDraft);
+    }
+
+    await widget.controller.clearActiveFormDraft();
+
     if (widget.controller.backgroundVoiceUpload) {
       final scannedBarcode = _activeItem!.barcode;
       final itemId = _activeItem!.id;
@@ -417,6 +761,7 @@ class _ScanScreenState extends State<ScanScreen> {
       if (!mounted) return;
       setState(() {
         _activeItem = null;
+        _activeCatalogProduct = null;
         _isEditingPersistedItem = false;
       });
       final hasKey = widget.controller.hasActiveAiKey;
@@ -430,6 +775,7 @@ class _ScanScreenState extends State<ScanScreen> {
           ),
         ),
       );
+      _refocusHidIfNeeded();
       return;
     }
 
@@ -446,8 +792,8 @@ class _ScanScreenState extends State<ScanScreen> {
     setState(() {
       _isProcessingVoice = false;
       if (resultItem.status == StocktakeItemStatus.pendingAudio) {
-        // Saved offline in queue; clear active card so user can scan next immediately
         _activeItem = null;
+        _activeCatalogProduct = null;
         _isEditingPersistedItem = false;
       } else {
         final extracted = <String>{
@@ -460,6 +806,7 @@ class _ScanScreenState extends State<ScanScreen> {
           resultItem,
           extracted: extracted,
           isPersisted: true,
+          catalogProduct: _activeCatalogProduct,
         );
       }
     });
@@ -486,23 +833,26 @@ class _ScanScreenState extends State<ScanScreen> {
         extracted.add('name');
       }
       if (parsed.quantity != null) {
-        _qtyCtrl.text = _fmtNum(parsed.quantity!);
+        _qtyCtrl.text = formatEditableNumber(parsed.quantity!);
         extracted.add('quantity');
+        _qtyErrorText = null;
       }
       _unit = parsed.unit;
       if (parsed.price != null) {
-        _priceCtrl.text = _fmtNum(parsed.price!);
+        _priceCtrl.text = formatEditableNumber(parsed.price!);
         _priceCurrency = parsed.priceCurrency;
         extracted.add('price');
+        _priceErrorText = null;
       }
       if (parsed.cost != null) {
-        _costCtrl.text = _fmtNum(parsed.cost!);
+        _costCtrl.text = formatEditableNumber(parsed.cost!);
         _costCurrency = parsed.costCurrency;
         extracted.add('cost');
       }
       _categoryCtrl.text = parsed.category;
       _extractedFields = extracted;
     });
+    _scheduleDraftAutosave();
   }
 
   Future<void> _toggleActiveAudioPlayback() async {
@@ -515,6 +865,46 @@ class _ScanScreenState extends State<ScanScreen> {
     } else {
       await widget.controller.beepService.playRecordedAudio(path);
       if (mounted) setState(() => _isPlayingActiveAudio = true);
+    }
+  }
+
+  Future<void> _confirmCloseActiveForm() async {
+    if (_activeItem == null) return;
+    final draft = _buildDraftFromForm();
+    if (_hasUnsavedChanges(draft)) {
+      final discard = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('إغلاق دون حفظ؟'),
+          content: const Text(
+            'يوجد تعديلات غير محفوظة على هذه المادة. هل تريد إغلاق البطاقة وتجاهل التعديلات؟',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('البقاء'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: Colors.red.shade700),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('إغلاق وتجاهل'),
+            ),
+          ],
+        ),
+      );
+      if (discard != true) return;
+    }
+
+    await widget.controller.beepService.stopRecordedAudio();
+    await widget.controller.clearActiveFormDraft();
+    if (mounted) {
+      setState(() {
+        _activeItem = null;
+        _activeCatalogProduct = null;
+        _isEditingPersistedItem = false;
+        _isPlayingActiveAudio = false;
+      });
+      _refocusHidIfNeeded();
     }
   }
 
@@ -543,36 +933,77 @@ class _ScanScreenState extends State<ScanScreen> {
     );
     if (ok == true) {
       await widget.controller.beepService.stopRecordedAudio();
-      await widget.controller.deleteItem(item.id);
+      await widget.controller.clearActiveFormDraft();
+      final deleted = await widget.controller.deleteItem(
+        item.id,
+        deleteAudioFileNow: false,
+      );
       await _loadZoneItems();
-      if (mounted) {
-        setState(() {
-          _activeItem = null;
-          _isEditingPersistedItem = false;
-          _isPlayingActiveAudio = false;
-        });
+      if (!mounted) return;
+      setState(() {
+        _activeItem = null;
+        _activeCatalogProduct = null;
+        _isEditingPersistedItem = false;
+        _isPlayingActiveAudio = false;
+      });
+      _refocusHidIfNeeded();
+
+      if (deleted != null) {
+        var undone = false;
+        final controller = ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            duration: const Duration(seconds: 5),
+            content: Text(
+              'تم حذف «${deleted.name.isEmpty ? deleted.barcode : deleted.name}»',
+            ),
+            action: SnackBarAction(
+              label: 'تراجع',
+              onPressed: () {
+                undone = true;
+                unawaited(widget.controller.restoreDeletedItem(deleted));
+              },
+            ),
+          ),
+        );
+        unawaited(
+          controller.closed.then((_) {
+            if (!undone) {
+              return widget.controller.finalizeAudioDeletion(deleted.audioPath);
+            }
+          }),
+        );
       }
     }
   }
 
   Future<void> _saveCurrentItem() async {
     if (_activeItem == null) return;
+
+    final parsedQty = parseLocalizedDouble(_qtyCtrl.text);
+    final parsedPrice = parseLocalizedDouble(_priceCtrl.text);
+    final qtyValid = parsedQty != null && parsedQty >= 0;
+    final priceValid = parsedPrice != null && parsedPrice > 0;
+
+    setState(() {
+      _qtyErrorText = qtyValid ? null : 'أدخل كمية صالحة (0 أو أكبر)';
+      _priceErrorText = priceValid ? null : 'أدخل سعر مبيع أكبر من صفر';
+    });
+
     final draft = _buildDraftFromForm();
-    if (draft.name.trim().isEmpty ||
-        draft.rawPrice == null ||
-        draft.rawPrice! <= 0) {
+    if (draft.name.trim().isEmpty || !qtyValid || !priceValid) {
       await widget.controller.beepService.playErrorBeep();
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text(
-            'يرجى إدخال اسم المادة وسعر مبيع صالح (أكبر من صفر) قبل الحفظ.',
+            'يرجى إدخال اسم المادة وكمية صالحة (0 أو أكبر) وسعر مبيع أكبر من صفر.',
           ),
         ),
       );
       return;
     }
 
+    await widget.controller.clearActiveFormDraft();
     await widget.controller.saveItem(draft);
     await widget.controller.beepService.playSaveSuccessBeep();
     await _loadZoneItems();
@@ -580,6 +1011,7 @@ class _ScanScreenState extends State<ScanScreen> {
     if (mounted) {
       setState(() {
         _activeItem = null;
+        _activeCatalogProduct = null;
         _isEditingPersistedItem = false;
         _isPlayingActiveAudio = false;
       });
@@ -589,6 +1021,36 @@ class _ScanScreenState extends State<ScanScreen> {
           content: Text('تم حفظ «${draft.name}» بنجاح'),
         ),
       );
+      _refocusHidIfNeeded();
+    }
+  }
+
+  Future<void> _openAudioQueueScreen() async {
+    if (_cameraEnabled) {
+      try {
+        await _scannerController.stop();
+      } catch (_) {}
+      if (mounted && _torchOn) {
+        setState(() => _torchOn = false);
+      }
+    }
+
+    if (!mounted) return;
+    await Navigator.push(
+      context,
+      MaterialPageRoute<void>(
+        builder: (_) => AudioQueueScreen(controller: widget.controller),
+      ),
+    );
+
+    if (mounted) {
+      await _loadZoneItems();
+      if (_cameraEnabled) {
+        try {
+          await _scannerController.start();
+        } catch (_) {}
+      }
+      _refocusHidIfNeeded();
     }
   }
 
@@ -606,15 +1068,7 @@ class _ScanScreenState extends State<ScanScreen> {
             actions: [
               if (reviewQueueCount > 0)
                 TextButton.icon(
-                  onPressed: () {
-                    Navigator.push(
-                      context,
-                      MaterialPageRoute<void>(
-                        builder: (_) =>
-                            AudioQueueScreen(controller: widget.controller),
-                      ),
-                    ).then((_) => _loadZoneItems());
-                  },
+                  onPressed: _openAudioQueueScreen,
                   icon: isUploadingBg
                       ? const SizedBox(
                           width: 16,
@@ -690,20 +1144,64 @@ class _ScanScreenState extends State<ScanScreen> {
                       : Icons.usb_rounded,
                 ),
                 onPressed: () {
-                  setState(() => _cameraEnabled = !_cameraEnabled);
-                  if (!_cameraEnabled) {
-                    _hidFocusNode.requestFocus();
-                  }
+                  setState(() {
+                    _cameraEnabled = !_cameraEnabled;
+                    if (!_cameraEnabled) _torchOn = false;
+                  });
+                  _refocusHidIfNeeded();
                 },
               ),
             ],
           ),
           body: Column(
             children: [
-              // Camera or HID Scanner Panel
+              if (_recoverableDraft != null && _activeItem == null)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 6, 12, 2),
+                  child: Material(
+                    color: Colors.blue.shade50,
+                    borderRadius: BorderRadius.circular(12),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 8,
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(Icons.restore_rounded,
+                              color: Colors.blue.shade800),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              'توجد مسودة غير محفوظة (${_recoverableDraft!.barcode})',
+                              style: TextStyle(
+                                fontWeight: FontWeight.bold,
+                                color: Colors.blue.shade900,
+                              ),
+                            ),
+                          ),
+                          TextButton(
+                            onPressed: () async {
+                              await widget.controller.clearActiveFormDraft();
+                              if (mounted) {
+                                setState(() => _recoverableDraft = null);
+                              }
+                            },
+                            child: const Text('تجاهل'),
+                          ),
+                          FilledButton.tonal(
+                            onPressed: () =>
+                                _restoreSavedDraft(_recoverableDraft!),
+                            child: const Text('استعادة'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
               if (_cameraEnabled)
                 SizedBox(
-                  height: _activeItem == null ? 240 : 145,
+                  height: _activeItem == null ? 230 : 140,
                   child: Stack(
                     fit: StackFit.expand,
                     children: [
@@ -713,13 +1211,12 @@ class _ScanScreenState extends State<ScanScreen> {
                           for (final barcode in capture.barcodes) {
                             final value = barcode.rawValue;
                             if (value != null && value.trim().isNotEmpty) {
-                              _onBarcodeScanned(value);
+                              _onBarcodeScanned(value, fromCamera: true);
                               break;
                             }
                           }
                         },
                       ),
-                      // Center scan frame
                       Center(
                         child: Container(
                           width: 240,
@@ -733,7 +1230,6 @@ class _ScanScreenState extends State<ScanScreen> {
                           ),
                         ),
                       ),
-                      // Flash & Zoom overlay
                       Positioned(
                         top: 8,
                         left: 8,
@@ -780,41 +1276,53 @@ class _ScanScreenState extends State<ScanScreen> {
                     ],
                   ),
                 ),
-              // Always-available USB / Bluetooth HID barcode input
               Padding(
                 padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
-                child: TextField(
-                  controller: _hidController,
-                  focusNode: _hidFocusNode,
-                  textInputAction: TextInputAction.done,
-                  decoration: InputDecoration(
-                    isDense: true,
-                    prefixIcon: const Icon(Icons.barcode_reader),
-                    hintText:
-                        'قارئ الباركود الخارجي USB/Bluetooth أو إدخال يدوي + Enter',
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(12),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        key: const Key('hid_barcode_input'),
+                        controller: _hidController,
+                        focusNode: _hidFocusNode,
+                        textInputAction: TextInputAction.done,
+                        decoration: InputDecoration(
+                          isDense: true,
+                          prefixIcon: const Icon(Icons.barcode_reader),
+                          hintText:
+                              'قارئ باركود USB/Bluetooth أو إدخال يدوي + Enter',
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          suffixIcon: IconButton(
+                            key: const Key('hid_submit_button'),
+                            tooltip: 'تأكيد الباركود',
+                            icon: const Icon(Icons.check_circle_outline),
+                            onPressed: () {
+                              final code = _hidController.text.trim();
+                              if (code.isNotEmpty) {
+                                _hidController.clear();
+                                _onBarcodeScanned(code);
+                              }
+                            },
+                          ),
+                        ),
+                        onSubmitted: (value) {
+                          if (value.trim().isNotEmpty) {
+                            _hidController.clear();
+                            _onBarcodeScanned(value);
+                            _refocusHidIfNeeded();
+                          }
+                        },
+                      ),
                     ),
-                    suffixIcon: IconButton(
-                      icon: const Icon(Icons.check_circle_outline),
-                      onPressed: () {
-                        final code = _hidController.text.trim();
-                        if (code.isNotEmpty) {
-                          _hidController.clear();
-                          _onBarcodeScanned(code);
-                        }
-                      },
+                    const SizedBox(width: 6),
+                    FilledButton.tonalIcon(
+                      onPressed: _startItemWithoutBarcode,
+                      icon: const Icon(Icons.tag_rounded, size: 18),
+                      label: const Text('بدون باركود'),
                     ),
-                  ),
-                  onSubmitted: (value) {
-                    if (value.trim().isNotEmpty) {
-                      _hidController.clear();
-                      _onBarcodeScanned(value);
-                      if (!_cameraEnabled) {
-                        _hidFocusNode.requestFocus();
-                      }
-                    }
-                  },
+                  ],
                 ),
               ),
               Expanded(
@@ -833,235 +1341,367 @@ class _ScanScreenState extends State<ScanScreen> {
     final item = _activeItem!;
     final draft = _buildDraftFromForm();
     final profit = draft.expectedUnitProfitSyp(widget.controller.exchangeRate);
+    final eanCheck = BarcodeUtils.checkEanChecksum(item.barcode);
+    final warnings = widget.controller.validateItem(
+      draft,
+      catalogProduct: _activeCatalogProduct,
+    );
 
-    return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(14, 4, 14, 24),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          // Barcode Header with optional audio playback & delete buttons
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-            decoration: BoxDecoration(
-              color: Theme.of(context)
-                  .colorScheme
-                  .primaryContainer
-                  .withValues(alpha: 0.5),
-              borderRadius: BorderRadius.circular(12),
-            ),
-            child: Row(
+    return Column(
+      children: [
+        Expanded(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(14, 4, 14, 16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                const Icon(Icons.qr_code_2_rounded, size: 20),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Text(
-                    'باركود: ${item.barcode}',
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontWeight: FontWeight.bold),
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: Theme.of(context)
+                        .colorScheme
+                        .primaryContainer
+                        .withValues(alpha: 0.55),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.qr_code_2_rounded, size: 20),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          'باركود: ${item.barcode}',
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontWeight: FontWeight.bold),
+                        ),
+                      ),
+                      if (profit != null)
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: profit >= 0
+                                ? Colors.green.shade100
+                                : Colors.red.shade100,
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Text(
+                            'الربح: ${_fmtNum(profit)} ل.س',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                              color: profit >= 0
+                                  ? Colors.green.shade900
+                                  : Colors.red.shade900,
+                            ),
+                          ),
+                        ),
+                      if (item.audioPath != null && item.audioPath!.isNotEmpty)
+                        IconButton(
+                          tooltip: 'الاستماع للتسجيل الصوتي',
+                          icon: Icon(
+                            _isPlayingActiveAudio
+                                ? Icons.stop_circle_rounded
+                                : Icons.play_circle_fill_rounded,
+                            size: 22,
+                            color: Theme.of(context).colorScheme.primary,
+                          ),
+                          onPressed: _toggleActiveAudioPlayback,
+                        ),
+                      if (_isEditingPersistedItem)
+                        IconButton(
+                          tooltip: 'حذف المادة',
+                          icon: Icon(
+                            Icons.delete_outline_rounded,
+                            size: 20,
+                            color: Colors.red.shade700,
+                          ),
+                          onPressed: _confirmDeleteActiveItem,
+                        ),
+                      IconButton(
+                        tooltip: 'إغلاق البطاقة',
+                        icon: const Icon(Icons.close_rounded, size: 20),
+                        onPressed: _confirmCloseActiveForm,
+                      ),
+                    ],
                   ),
                 ),
-                if (profit != null)
+                if (eanCheck == false) ...[
+                  const SizedBox(height: 6),
                   Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                    padding: const EdgeInsets.all(8),
                     decoration: BoxDecoration(
-                      color: profit >= 0
-                          ? Colors.green.shade100
-                          : Colors.red.shade100,
-                      borderRadius: BorderRadius.circular(8),
+                      color: const Color(0xFFFFF3CD),
+                      borderRadius: BorderRadius.circular(10),
                     ),
-                    child: Text(
-                      'الربح: ${_fmtNum(profit)} ل.س',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.bold,
-                        color: profit >= 0
-                            ? Colors.green.shade900
-                            : Colors.red.shade900,
+                    child: const Row(
+                      children: [
+                        Icon(Icons.error_outline_rounded,
+                            size: 18, color: Color(0xFF92400E)),
+                        SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            'تنبيه: خانة التدقيق في باركود EAN غير مطابقة — تحقق من الرقم.',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: Color(0xFF92400E),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+                if (_activeCatalogProduct != null) ...[
+                  const SizedBox(height: 6),
+                  Container(
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                      color: Colors.teal.shade50,
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(Icons.menu_book_rounded,
+                            size: 18, color: Colors.teal.shade800),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            'من كتالوج خير الشام — السعر السابق: '
+                            '${formatEditableNumber(_activeCatalogProduct!.price)} '
+                            '${_activeCatalogProduct!.priceCurrency == 'usd' ? '\$' : 'ل.س'}',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: Colors.teal.shade900,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+                if (warnings.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: Colors.orange.shade50,
+                      border: Border.all(color: Colors.orange.shade300),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: warnings
+                          .map(
+                            (w) => Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 2),
+                              child: Row(
+                                children: [
+                                  Icon(Icons.warning_amber_rounded,
+                                      size: 16, color: Colors.orange.shade900),
+                                  const SizedBox(width: 6),
+                                  Expanded(
+                                    child: Text(
+                                      w.message,
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w600,
+                                        color: Colors.orange.shade900,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          )
+                          .toList(),
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _manualVoiceCtrl,
+                        onChanged: (_) => _scheduleDraftAutosave(),
+                        decoration: InputDecoration(
+                          isDense: true,
+                          labelText: 'النص المفرّغ أو كتابة جملة يدوية',
+                          hintText:
+                              'مثال: شاي العروسة 250 غرام، كرتونتين ضرب 12، مبيع 28 ألف',
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                        ),
                       ),
                     ),
-                  ),
-                if (item.audioPath != null && item.audioPath!.isNotEmpty)
-                  IconButton(
-                    tooltip: 'الاستماع للتسجيل الصوتي',
-                    icon: Icon(
-                      _isPlayingActiveAudio
-                          ? Icons.stop_circle_rounded
-                          : Icons.play_circle_fill_rounded,
-                      size: 22,
-                      color: Theme.of(context).colorScheme.primary,
+                    const SizedBox(width: 6),
+                    FilledButton.tonal(
+                      onPressed: _parseManualTextLocally,
+                      child: const Text('تحليل'),
                     ),
-                    onPressed: _toggleActiveAudioPlayback,
-                  ),
-                if (_isEditingPersistedItem)
-                  IconButton(
-                    tooltip: 'حذف المادة',
-                    icon: Icon(
-                      Icons.delete_outline_rounded,
-                      size: 20,
-                      color: Colors.red.shade700,
-                    ),
-                    onPressed: _confirmDeleteActiveItem,
-                  ),
-                IconButton(
-                  icon: const Icon(Icons.close_rounded, size: 20),
-                  onPressed: () {
-                    widget.controller.beepService.stopRecordedAudio();
-                    setState(() {
-                      _activeItem = null;
-                      _isEditingPersistedItem = false;
-                      _isPlayingActiveAudio = false;
-                    });
-                  },
+                  ],
                 ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 10),
-
-          // Push-to-Talk Big Thumb Button with Slide-to-Cancel & Waveform
-          _buildPushToTalkBar(context),
-          const SizedBox(height: 10),
-
-          // Manual text + local Arabic parser
-          Row(
-            children: [
-              Expanded(
-                child: TextField(
-                  controller: _manualVoiceCtrl,
+                const SizedBox(height: 10),
+                _buildStatusField(
+                  fieldKey: const Key('item_name_field'),
+                  controller: _nameCtrl,
+                  label: 'اسم المادة (مع الوزن/الحجم)',
+                  isFilled: _nameCtrl.text.trim().isNotEmpty,
+                  isExtracted: _extractedFields.contains('name'),
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(
+                      child: _buildStatusField(
+                        fieldKey: const Key('item_qty_field'),
+                        controller: _qtyCtrl,
+                        focusNode: _qtyFocusNode,
+                        label: 'الكمية',
+                        errorText: _qtyErrorText,
+                        keyboardType: const TextInputType.numberWithOptions(
+                          decimal: true,
+                        ),
+                        isFilled: parseLocalizedDouble(_qtyCtrl.text) != null &&
+                            (parseLocalizedDouble(_qtyCtrl.text) ?? -1) >= 0,
+                        isExtracted: _extractedFields.contains('quantity'),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    SegmentedButton<String>(
+                      segments: const [
+                        ButtonSegment(value: 'piece', label: Text('قطعة')),
+                        ButtonSegment(value: 'kg', label: Text('كيلو')),
+                      ],
+                      selected: {_unit},
+                      onSelectionChanged: (s) {
+                        setState(() => _unit = s.first);
+                        _scheduleDraftAutosave();
+                      },
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(
+                      child: _buildStatusField(
+                        fieldKey: const Key('item_price_field'),
+                        controller: _priceCtrl,
+                        label: 'سعر المبيع',
+                        errorText: _priceErrorText,
+                        keyboardType: const TextInputType.numberWithOptions(
+                          decimal: true,
+                        ),
+                        isFilled:
+                            (parseLocalizedDouble(_priceCtrl.text) ?? 0) > 0,
+                        isExtracted: _extractedFields.contains('price'),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    SegmentedButton<String>(
+                      segments: const [
+                        ButtonSegment(value: 'syp', label: Text('ل.س')),
+                        ButtonSegment(value: 'usd', label: Text('\$')),
+                      ],
+                      selected: {_priceCurrency},
+                      onSelectionChanged: (s) {
+                        setState(() => _priceCurrency = s.first);
+                        _scheduleDraftAutosave();
+                      },
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(
+                      child: _buildStatusField(
+                        fieldKey: const Key('item_cost_field'),
+                        controller: _costCtrl,
+                        label: 'سعر التكلفة / الجملة (اختياري)',
+                        keyboardType: const TextInputType.numberWithOptions(
+                          decimal: true,
+                        ),
+                        isFilled:
+                            (parseLocalizedDouble(_costCtrl.text) ?? 0) > 0,
+                        isExtracted: _extractedFields.contains('cost'),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    SegmentedButton<String>(
+                      segments: const [
+                        ButtonSegment(value: 'syp', label: Text('ل.س')),
+                        ButtonSegment(value: 'usd', label: Text('\$')),
+                      ],
+                      selected: {_costCurrency},
+                      onSelectionChanged: (s) {
+                        setState(() => _costCurrency = s.first);
+                        _scheduleDraftAutosave();
+                      },
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _categoryCtrl,
+                  onChanged: (_) => _scheduleDraftAutosave(),
                   decoration: InputDecoration(
                     isDense: true,
-                    labelText: 'النص المفرّغ أو كتابة جملة يدوية',
-                    hintText:
-                        'مثال: شاي العروسة 250 غرام، كرتونتين ضرب 12، مبيع 28 ألف',
+                    labelText: 'التصنيف',
                     border: OutlineInputBorder(
                       borderRadius: BorderRadius.circular(12),
                     ),
                   ),
                 ),
-              ),
-              const SizedBox(width: 6),
-              FilledButton.tonal(
-                onPressed: _parseManualTextLocally,
-                child: const Text('تحليل'),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-
-          // Color-coded fields: Green = extracted/valid, Amber = missing
-          _buildStatusField(
-            controller: _nameCtrl,
-            label: 'اسم المادة (مع الوزن/الحجم)',
-            isFilled: _nameCtrl.text.trim().isNotEmpty,
-            isExtracted: _extractedFields.contains('name'),
-          ),
-          const SizedBox(height: 8),
-
-          Row(
-            children: [
-              Expanded(
-                child: _buildStatusField(
-                  controller: _qtyCtrl,
-                  label: 'الكمية',
-                  keyboardType:
-                      const TextInputType.numberWithOptions(decimal: true),
-                  isFilled: (parseLocalizedDouble(_qtyCtrl.text) ?? 0) > 0,
-                  isExtracted: _extractedFields.contains('quantity'),
-                ),
-              ),
-              const SizedBox(width: 8),
-              SegmentedButton<String>(
-                segments: const [
-                  ButtonSegment(value: 'piece', label: Text('قطعة')),
-                  ButtonSegment(value: 'kg', label: Text('كيلو')),
-                ],
-                selected: {_unit},
-                onSelectionChanged: (s) => setState(() => _unit = s.first),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-
-          // Price row with independent currency toggle
-          Row(
-            children: [
-              Expanded(
-                child: _buildStatusField(
-                  controller: _priceCtrl,
-                  label: 'سعر المبيع',
-                  keyboardType:
-                      const TextInputType.numberWithOptions(decimal: true),
-                  isFilled: (parseLocalizedDouble(_priceCtrl.text) ?? 0) > 0,
-                  isExtracted: _extractedFields.contains('price'),
-                ),
-              ),
-              const SizedBox(width: 8),
-              SegmentedButton<String>(
-                segments: const [
-                  ButtonSegment(value: 'syp', label: Text('ل.س')),
-                  ButtonSegment(value: 'usd', label: Text('\$')),
-                ],
-                selected: {_priceCurrency},
-                onSelectionChanged: (s) =>
-                    setState(() => _priceCurrency = s.first),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-
-          // Cost row with independent currency toggle
-          Row(
-            children: [
-              Expanded(
-                child: _buildStatusField(
-                  controller: _costCtrl,
-                  label: 'سعر التكلفة / الجملة (اختياري)',
-                  keyboardType:
-                      const TextInputType.numberWithOptions(decimal: true),
-                  isFilled: (parseLocalizedDouble(_costCtrl.text) ?? 0) > 0,
-                  isExtracted: _extractedFields.contains('cost'),
-                ),
-              ),
-              const SizedBox(width: 8),
-              SegmentedButton<String>(
-                segments: const [
-                  ButtonSegment(value: 'syp', label: Text('ل.س')),
-                  ButtonSegment(value: 'usd', label: Text('\$')),
-                ],
-                selected: {_costCurrency},
-                onSelectionChanged: (s) =>
-                    setState(() => _costCurrency = s.first),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-
-          TextField(
-            controller: _categoryCtrl,
-            decoration: InputDecoration(
-              isDense: true,
-              labelText: 'التصنيف',
-              border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(12),
-              ),
+              ],
             ),
           ),
-          const SizedBox(height: 14),
-
-          FilledButton.icon(
-            style: FilledButton.styleFrom(
-              padding: const EdgeInsets.symmetric(vertical: 14),
+        ),
+        SafeArea(
+          top: false,
+          child: Container(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
+            decoration: BoxDecoration(
+              color: Theme.of(context).colorScheme.surface,
+              boxShadow: const [
+                BoxShadow(
+                  color: Colors.black12,
+                  blurRadius: 6,
+                  offset: Offset(0, -2),
+                ),
+              ],
             ),
-            onPressed: _saveCurrentItem,
-            icon: const Icon(Icons.check_circle_rounded),
-            label: const Text(
-              'حفظ المادة والمتابعة',
-              style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _buildPushToTalkBar(context),
+                const SizedBox(height: 8),
+                SizedBox(
+                  height: 56,
+                  child: FilledButton.icon(
+                    onPressed: _saveCurrentItem,
+                    icon: const Icon(Icons.check_circle_rounded),
+                    label: const Text(
+                      'حفظ المادة والمتابعة',
+                      style:
+                          TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                    ),
+                  ),
+                ),
+              ],
             ),
           ),
-        ],
-      ),
+        ),
+      ],
     );
   }
 
@@ -1069,7 +1709,8 @@ class _ScanScreenState extends State<ScanScreen> {
     final scheme = Theme.of(context).colorScheme;
     if (_isProcessingVoice) {
       return Container(
-        padding: const EdgeInsets.all(14),
+        height: 56,
+        padding: const EdgeInsets.symmetric(horizontal: 14),
         decoration: BoxDecoration(
           color: scheme.secondaryContainer,
           borderRadius: BorderRadius.circular(16),
@@ -1105,14 +1746,15 @@ class _ScanScreenState extends State<ScanScreen> {
       onLongPressCancel: () => _finishPttRecording(cancelled: true),
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 180),
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+        constraints: const BoxConstraints(minHeight: 56),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
         decoration: BoxDecoration(
           color: _isRecording
               ? (_isCancelingSlide
                   ? Colors.red.shade700
-                  : const Color(0xFF0F6E52))
-              : scheme.primary,
-          borderRadius: BorderRadius.circular(18),
+                  : const Color(0xFF0A5C44))
+              : const Color(0xFF0F6E52),
+          borderRadius: BorderRadius.circular(16),
         ),
         child: _isRecording
             ? Column(
@@ -1126,11 +1768,11 @@ class _ScanScreenState extends State<ScanScreen> {
                               color: Colors.redAccent, size: 16),
                           const SizedBox(width: 6),
                           Text(
-                            _formatDuration(_recordDuration),
+                            '${_formatDuration(_recordDuration)} / 01:00',
                             style: const TextStyle(
                               color: Colors.white,
                               fontWeight: FontWeight.bold,
-                              fontSize: 16,
+                              fontSize: 15,
                             ),
                           ),
                         ],
@@ -1146,9 +1788,9 @@ class _ScanScreenState extends State<ScanScreen> {
                       ),
                     ],
                   ),
-                  const SizedBox(height: 10),
+                  const SizedBox(height: 8),
                   SizedBox(
-                    height: 28,
+                    height: 24,
                     child: Row(
                       mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                       crossAxisAlignment: CrossAxisAlignment.center,
@@ -1157,7 +1799,7 @@ class _ScanScreenState extends State<ScanScreen> {
                             (amp) => AnimatedContainer(
                               duration: const Duration(milliseconds: 80),
                               width: 4,
-                              height: (amp * 26).clamp(4.0, 26.0),
+                              height: (amp * 22).clamp(4.0, 22.0),
                               decoration: BoxDecoration(
                                 color: Colors.white,
                                 borderRadius: BorderRadius.circular(4),
@@ -1172,7 +1814,7 @@ class _ScanScreenState extends State<ScanScreen> {
             : const Row(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  Icon(Icons.mic_rounded, color: Colors.white, size: 28),
+                  Icon(Icons.mic_rounded, color: Colors.white, size: 26),
                   SizedBox(width: 10),
                   Text(
                     'اضغط مع الاستمرار للتحدث (Push-to-Talk)',
@@ -1189,23 +1831,37 @@ class _ScanScreenState extends State<ScanScreen> {
   }
 
   Widget _buildStatusField({
+    Key? fieldKey,
     required TextEditingController controller,
     required String label,
     required bool isFilled,
     required bool isExtracted,
+    FocusNode? focusNode,
+    String? errorText,
     TextInputType? keyboardType,
   }) {
-    final Color borderColor = isFilled
-        ? (isExtracted ? Colors.green.shade600 : Colors.teal.shade600)
-        : Colors.amber.shade700;
+    final Color borderColor = errorText != null
+        ? Colors.red.shade700
+        : (isFilled
+            ? (isExtracted ? Colors.green.shade700 : Colors.teal.shade700)
+            : Colors.amber.shade800);
 
     return TextField(
+      key: fieldKey,
       controller: controller,
+      focusNode: focusNode,
       keyboardType: keyboardType,
-      onChanged: (_) => setState(() {}),
+      onChanged: (_) {
+        setState(() {
+          if (controller == _qtyCtrl) _qtyErrorText = null;
+          if (controller == _priceCtrl) _priceErrorText = null;
+        });
+        _scheduleDraftAutosave();
+      },
       decoration: InputDecoration(
         isDense: true,
         labelText: label,
+        errorText: errorText,
         suffixIcon: Icon(
           isFilled ? Icons.check_circle_rounded : Icons.warning_amber_rounded,
           color: borderColor,
@@ -1229,7 +1885,7 @@ class _ScanScreenState extends State<ScanScreen> {
         child: Padding(
           padding: EdgeInsets.all(24),
           child: Text(
-            'وجّه الكاميرا نحو أي باركود أو استخدم القارئ الخارجي لبدء جرد هذا القسم.',
+            'وجّه الكاميرا نحو أي باركود أو استخدم القارئ الخارجي أو زر «بدون باركود» لبدء جرد هذا القسم.',
             textAlign: TextAlign.center,
             style: TextStyle(color: Colors.black54, fontSize: 15),
           ),
@@ -1295,6 +1951,10 @@ class _ScanScreenState extends State<ScanScreen> {
                     final isParsed = item.status == StocktakeItemStatus.parsed;
                     final isUploading =
                         widget.controller.isItemUploadingInBackground(item.id);
+                    final statusLabel = isPending
+                        ? (isUploading ? 'قيد التفريغ' : 'بانتظار التفريغ')
+                        : (isParsed ? 'للمراجعة' : 'محفوظ');
+
                     return Card(
                       elevation: 0.5,
                       child: ListTile(
@@ -1334,14 +1994,18 @@ class _ScanScreenState extends State<ScanScreen> {
                           style: const TextStyle(fontWeight: FontWeight.bold),
                         ),
                         subtitle: Text(
-                          '${item.barcode} • ${_fmtNum(item.quantity)} ${item.unit == 'kg' ? 'كيلو' : 'قطعة'}'
+                          '$statusLabel • ${item.barcode} • ${_fmtNum(item.effectiveQuantity)} ${item.unit == 'kg' ? 'كيلو' : 'قطعة'}'
                           '${item.rawPrice != null ? ' • ${_fmtNum(item.rawPrice!)} ${item.priceCurrency == 'usd' ? '\$' : 'ل.س'}' : ''}',
                         ),
-                        onTap: () {
+                        onTap: () async {
+                          final catalog = await widget.controller
+                              .findCatalogByBarcode(item.barcode);
+                          if (!mounted) return;
                           setState(() {
                             _populateFormFromItem(
                               item,
                               isPersisted: true,
+                              catalogProduct: catalog,
                               extracted: {
                                 if (item.name.isNotEmpty) 'name',
                                 if (item.rawPrice != null) 'price',
@@ -1369,156 +2033,5 @@ class _ScanScreenState extends State<ScanScreen> {
   static String _fmtNum(double v) {
     if (v == v.roundToDouble()) return v.round().toString();
     return v.toStringAsFixed(2);
-  }
-}
-
-class _DuplicateActionResult {
-  final String type;
-  final double? customDelta;
-
-  const _DuplicateActionResult(this.type, {this.customDelta});
-}
-
-class _DuplicateGuardSheet extends StatefulWidget {
-  final StocktakeItem existing;
-  final String zoneName;
-
-  const _DuplicateGuardSheet({
-    required this.existing,
-    required this.zoneName,
-  });
-
-  @override
-  State<_DuplicateGuardSheet> createState() => _DuplicateGuardSheetState();
-}
-
-class _DuplicateGuardSheetState extends State<_DuplicateGuardSheet> {
-  final TextEditingController _customQtyCtrl = TextEditingController(text: '1');
-
-  @override
-  void dispose() {
-    _customQtyCtrl.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final existing = widget.existing;
-    final qtyText = existing.quantity == existing.quantity.roundToDouble()
-        ? existing.quantity.round().toString()
-        : existing.quantity.toStringAsFixed(2);
-
-    return Padding(
-      padding: EdgeInsets.fromLTRB(
-        20,
-        18,
-        20,
-        MediaQuery.of(context).viewInsets.bottom + 20,
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            children: [
-              Icon(Icons.warning_amber_rounded,
-                  color: Colors.amber.shade800, size: 28),
-              const SizedBox(width: 8),
-              const Expanded(
-                child: Text(
-                  'تنبيه: باركود مكرر!',
-                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          Container(
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: Colors.amber.withValues(alpha: 0.12),
-              borderRadius: BorderRadius.circular(12),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  existing.name.isEmpty
-                      ? 'تسجيل بانتظار التفريغ'
-                      : existing.name,
-                  style: const TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-                const SizedBox(height: 4),
-                Text('الباركود: ${existing.barcode}'),
-                Text('القسم: ${widget.zoneName}'),
-                Text(
-                  'الكمية الحالية: $qtyText ${existing.unit == 'kg' ? 'كيلو' : 'قطعة'}',
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 14),
-          Row(
-            children: [
-              Expanded(
-                child: FilledButton.icon(
-                  onPressed: () => Navigator.pop(
-                    context,
-                    const _DuplicateActionResult('inc_1'),
-                  ),
-                  icon: const Icon(Icons.add_rounded),
-                  label: const Text('زيادة +1'),
-                ),
-              ),
-              const SizedBox(width: 8),
-              SizedBox(
-                width: 90,
-                child: TextField(
-                  controller: _customQtyCtrl,
-                  keyboardType:
-                      const TextInputType.numberWithOptions(decimal: true),
-                  decoration: const InputDecoration(
-                    labelText: 'إضافة',
-                    isDense: true,
-                    border: OutlineInputBorder(),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 6),
-              FilledButton.tonal(
-                onPressed: () => Navigator.pop(
-                  context,
-                  _DuplicateActionResult(
-                    'inc_custom',
-                    customDelta: parseLocalizedDouble(_customQtyCtrl.text),
-                  ),
-                ),
-                child: const Text('تطبيق'),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          OutlinedButton.icon(
-            onPressed: () => Navigator.pop(
-              context,
-              const _DuplicateActionResult('edit'),
-            ),
-            icon: const Icon(Icons.edit_outlined),
-            label: const Text('فتح المادة وتعديلها'),
-          ),
-          const SizedBox(height: 6),
-          TextButton(
-            onPressed: () => Navigator.pop(
-              context,
-              const _DuplicateActionResult('ignore'),
-            ),
-            child: const Text('تجاهل المسح'),
-          ),
-        ],
-      ),
-    );
   }
 }

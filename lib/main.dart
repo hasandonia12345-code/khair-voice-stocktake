@@ -11,13 +11,38 @@ Future<void> main() async {
   runApp(KhairVoiceStocktakeApp(controller: controller));
 }
 
-class KhairVoiceStocktakeApp extends StatelessWidget {
+class KhairVoiceStocktakeApp extends StatefulWidget {
   final StocktakeController controller;
 
   const KhairVoiceStocktakeApp({
     super.key,
     required this.controller,
   });
+
+  @override
+  State<KhairVoiceStocktakeApp> createState() => _KhairVoiceStocktakeAppState();
+}
+
+class _KhairVoiceStocktakeAppState extends State<KhairVoiceStocktakeApp>
+    with WidgetsBindingObserver {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      widget.controller.onAppResumed();
+    }
+  }
 
   @override
   Widget build(BuildContext context) {

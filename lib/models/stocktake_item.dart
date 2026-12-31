@@ -39,6 +39,9 @@ class StocktakeItem {
   final StocktakeItemStatus status;
   final double? confidence;
   final List<String> missingFields;
+
+  /// Amount added while the recording is still waiting for transcription.
+  final double pendingQuantityDelta;
   final DateTime createdAt;
   final DateTime updatedAt;
 
@@ -59,12 +62,19 @@ class StocktakeItem {
     this.status = StocktakeItemStatus.saved,
     this.confidence,
     this.missingFields = const [],
+    this.pendingQuantityDelta = 0,
     required this.createdAt,
     required this.updatedAt,
   });
 
+  double get effectiveQuantity => quantity + pendingQuantityDelta;
+
   bool get isCompleteForAutoSave =>
-      name.trim().isNotEmpty && rawPrice != null && rawPrice! > 0;
+      name.trim().isNotEmpty &&
+      rawPrice != null &&
+      rawPrice! > 0 &&
+      quantity >= 0 &&
+      !missingFields.contains('quantity');
 
   double computePriceSyp(double exchangeRate) {
     final p = rawPrice ?? 0;
@@ -123,9 +133,11 @@ class StocktakeItem {
     String? category,
     String? transcript,
     String? audioPath,
+    bool clearAudioPath = false,
     StocktakeItemStatus? status,
     double? confidence,
     List<String>? missingFields,
+    double? pendingQuantityDelta,
     DateTime? createdAt,
     DateTime? updatedAt,
   }) {
@@ -142,10 +154,11 @@ class StocktakeItem {
       costCurrency: costCurrency ?? this.costCurrency,
       category: category ?? this.category,
       transcript: transcript ?? this.transcript,
-      audioPath: audioPath ?? this.audioPath,
+      audioPath: clearAudioPath ? null : (audioPath ?? this.audioPath),
       status: status ?? this.status,
       confidence: confidence ?? this.confidence,
       missingFields: missingFields ?? this.missingFields,
+      pendingQuantityDelta: pendingQuantityDelta ?? this.pendingQuantityDelta,
       createdAt: createdAt ?? this.createdAt,
       updatedAt: updatedAt ?? this.updatedAt,
     );
@@ -169,6 +182,7 @@ class StocktakeItem {
       'status': status.dbValue,
       'confidence': confidence,
       'missing_fields': jsonEncode(missingFields),
+      'pending_quantity_delta': pendingQuantityDelta,
       'created_at': createdAt.toUtc().toIso8601String(),
       'updated_at': updatedAt.toUtc().toIso8601String(),
     };
@@ -203,6 +217,8 @@ class StocktakeItem {
       status: StocktakeItemStatus.fromDb(map['status'] as String?),
       confidence: (map['confidence'] as num?)?.toDouble(),
       missingFields: parsedMissing,
+      pendingQuantityDelta:
+          ((map['pending_quantity_delta'] as num?) ?? 0).toDouble(),
       createdAt: DateTime.parse(map['created_at'] as String),
       updatedAt: DateTime.parse(map['updated_at'] as String),
     );

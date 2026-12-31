@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../models/zone.dart';
+import '../services/khair_exporter.dart';
 import '../state/stocktake_controller.dart';
 import 'audio_queue_screen.dart';
 import 'scan_screen.dart';
@@ -135,8 +136,30 @@ class ZonesScreen extends StatelessWidget {
                     ),
                   ),
                 ),
+              if (controller.catalogCount > 0)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.menu_book_rounded,
+                        size: 16,
+                        color: Colors.teal.shade700,
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        'كتالوج خير الشام مفعّل (${controller.catalogCount} مادة للتعبئة السريعة)',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: Colors.teal.shade900,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               Padding(
-                padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+                padding: const EdgeInsets.fromLTRB(16, 10, 16, 8),
                 child: Row(
                   children: [
                     Expanded(
@@ -273,22 +296,25 @@ class ZonesScreen extends StatelessWidget {
   Future<void> _handleExportAll(BuildContext context) async {
     final pending = controller.pendingAudioCount;
     final parsed = controller.parsedReadyCount;
-    if (pending > 0 || parsed > 0) {
-      final proceed = await _showUnfinishedExportWarning(
+    final inspection = await controller.inspectExportForAll();
+    if (!context.mounted) return;
+
+    if (pending > 0 || parsed > 0 || inspection.totalExcludedSaved > 0) {
+      final proceed = await _showExportWarningDialog(
         context,
         pendingCount: pending,
         parsedCount: parsed,
+        inspection: inspection,
       );
       if (proceed != true) return;
     }
 
-    final exportableCount = await controller.countExportableForAll();
     if (!context.mounted) return;
-    if (exportableCount == 0) {
+    if (inspection.exportableCount == 0) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text(
-            'لا توجد مواد محفوظة ومعتمدة للتصدير بعد. راجع واحفظ المواد أولاً.',
+            'لا توجد مواد محفوظة ومعتمدة (بكمية وسعر أكبر من صفر) للتصدير بعد.',
           ),
         ),
       );
@@ -305,6 +331,9 @@ class ZonesScreen extends StatelessWidget {
           ),
         ),
       );
+    } on UnitConflictException catch (e) {
+      if (!context.mounted) return;
+      await _showUnitConflictDialog(context, e);
     } catch (e) {
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -317,19 +346,23 @@ class ZonesScreen extends StatelessWidget {
     BuildContext context,
     ZoneSummary summary,
   ) async {
-    if (summary.pendingAudioCount > 0 || summary.parsedCount > 0) {
-      final proceed = await _showUnfinishedExportWarning(
+    final inspection = await controller.inspectExportForZone(summary.zone.id);
+    if (!context.mounted) return;
+
+    if (summary.pendingAudioCount > 0 ||
+        summary.parsedCount > 0 ||
+        inspection.totalExcludedSaved > 0) {
+      final proceed = await _showExportWarningDialog(
         context,
         pendingCount: summary.pendingAudioCount,
         parsedCount: summary.parsedCount,
+        inspection: inspection,
       );
       if (proceed != true) return;
     }
 
-    final exportableCount =
-        await controller.countExportableForZone(summary.zone.id);
     if (!context.mounted) return;
-    if (exportableCount == 0) {
+    if (inspection.exportableCount == 0) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
@@ -350,6 +383,9 @@ class ZonesScreen extends StatelessWidget {
           ),
         ),
       );
+    } on UnitConflictException catch (e) {
+      if (!context.mounted) return;
+      await _showUnitConflictDialog(context, e);
     } catch (e) {
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -358,10 +394,34 @@ class ZonesScreen extends StatelessWidget {
     }
   }
 
-  Future<bool?> _showUnfinishedExportWarning(
+  Future<void> _showUnitConflictDialog(
+    BuildContext context,
+    UnitConflictException error,
+  ) {
+    return showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('تعارض في وحدات القياس'),
+        content: Text(
+          'تعذّر دمج التصدير لأن الباركودات التالية مجرودة بالكيلو وبالقطعة معاً:\n\n'
+          '${error.barcodes.join('\n')}\n\n'
+          'يرجى توحيد الوحدة (كيلو أو قطعة) لهذه المواد ثم إعادة التصدير.',
+        ),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('حسناً'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<bool?> _showExportWarningDialog(
     BuildContext context, {
     required int pendingCount,
     required int parsedCount,
+    required ExportFilterSummary inspection,
   }) {
     final details = <String>[];
     if (pendingCount > 0) {
@@ -370,25 +430,41 @@ class ZonesScreen extends StatelessWidget {
     if (parsedCount > 0) {
       details.add('• $parsedCount مادة مفرّغة بانتظار المراجعة والحفظ.');
     }
+    if (inspection.excludedZeroQuantityCount > 0) {
+      details.add(
+        '• ${inspection.excludedZeroQuantityCount} مادة محفوظة بكمية صفر (مستبعدة من التصدير).',
+      );
+    }
+    if (inspection.excludedInvalidPriceOrNameCount > 0) {
+      details.add(
+        '• ${inspection.excludedInvalidPriceOrNameCount} مادة محفوظة بدون سعر صالح أو اسم (مستبعدة).',
+      );
+    }
 
     return showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('تنبيه قبل التصدير'),
         content: Text(
-          'يوجد عناصر غير معتمدة بعد:\n${details.join('\n')}\n\nلن تُدرج إلا المواد المعتمدة والمحفوظة فقط في ملف التصدير.\nهل تريد فتح شاشة المراجعة أو المتابعة بتصدير المحفوظ فقط؟',
+          'سيتم تصدير ${inspection.exportableCount} مادة فقط، وسيُستبعد ما يلي:\n${details.join('\n')}\n\nهل تريد فتح طابور المراجعة أم المتابعة بالتصدير الآن؟',
         ),
         actions: [
-          TextButton(
-            onPressed: () {
-              Navigator.pop(ctx, false);
-              _openAudioQueue(context);
-            },
-            child: const Text('فتح طابور المراجعة'),
-          ),
+          if (pendingCount > 0 || parsedCount > 0)
+            TextButton(
+              onPressed: () {
+                Navigator.pop(ctx, false);
+                _openAudioQueue(context);
+              },
+              child: const Text('فتح طابور المراجعة'),
+            )
+          else
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('إلغاء'),
+            ),
           FilledButton(
             onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('تصدير المحفوظ فقط'),
+            child: const Text('متابعة التصدير'),
           ),
         ],
       ),

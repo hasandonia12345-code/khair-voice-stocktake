@@ -10,6 +10,7 @@ class ParsedVoiceResult {
   final String category;
   final double confidence;
   final List<String> missingFields;
+  final String? warning;
 
   const ParsedVoiceResult({
     required this.transcript,
@@ -23,7 +24,23 @@ class ParsedVoiceResult {
     required this.category,
     required this.confidence,
     required this.missingFields,
+    this.warning,
   });
+
+  ParsedVoiceResult copyWithWarning(String message) => ParsedVoiceResult(
+        transcript: transcript,
+        name: name,
+        quantity: quantity,
+        unit: unit,
+        price: price,
+        priceCurrency: priceCurrency,
+        cost: cost,
+        costCurrency: costCurrency,
+        category: category,
+        confidence: confidence,
+        missingFields: missingFields,
+        warning: message,
+      );
 
   factory ParsedVoiceResult.fromJson(Map<String, dynamic> json) {
     final transcript = (json['transcript'] ?? '').toString().trim();
@@ -41,7 +58,8 @@ class ParsedVoiceResult {
     final costCurrency = _normalizeCurrency(json['costCurrency']);
 
     final rawCategory = json['category']?.toString().trim();
-    final category = (rawCategory == null || rawCategory.isEmpty) ? 'عام' : rawCategory;
+    final category =
+        (rawCategory == null || rawCategory.isEmpty) ? 'عام' : rawCategory;
 
     final confidence = (_toDouble(json['confidence']) ?? 0.5).clamp(0.0, 1.0);
 
@@ -98,7 +116,7 @@ class ParsedVoiceResult {
 
   static String _normalizeCurrency(dynamic value) {
     final s = (value ?? 'syp').toString().trim().toLowerCase();
-    if (s == 'usd' || s == '\$' || s.contains('دولار')) {
+    if (s == 'usd' || s == r'$' || s.contains('دولار')) {
       return 'usd';
     }
     return 'syp';

@@ -13,7 +13,11 @@ class GroqVoiceException extends GeminiVoiceException {
     super.message, {
     super.isNetworkError = false,
     super.statusCode,
+    super.retryAfter,
+    this.isModelUnavailable = false,
   });
+
+  final bool isModelUnavailable;
 
   @override
   String toString() => 'GroqVoiceException: $message';
@@ -22,12 +26,20 @@ class GroqVoiceException extends GeminiVoiceException {
 class GroqVoiceService {
   static const String defaultEndpoint = 'https://api.groq.com/openai/v1';
   static const String defaultWhisperModel = 'whisper-large-v3';
-  static const String defaultLlmModel = 'llama-3.3-70b-versatile';
-  static const String defaultLlmFallbackModel = 'llama-3.1-8b-instant';
+  static const String defaultLlmModel = 'openai/gpt-oss-120b';
+  static const String defaultLlmFallbackModel = 'openai/gpt-oss-20b';
+
+  static const Map<String, String> retiredModels = {
+    'llama-3.3-70b-versatile': defaultLlmModel,
+    'llama-3.1-8b-instant': defaultLlmFallbackModel,
+  };
+
+  static String migrateModel(String model) =>
+      retiredModels[model.trim()] ?? model.trim();
 
   static const String whisperPrompt =
       'جرد سوبرماركت باللهجة السورية: مية، ميتين، تلت مية، أربع مية، خمس مية، '
-      'ألف، ألفين ونص، خمسة وعشرين ألف، مية ألف، دولار، دولارين ونص، '
+      'ألف، ألفين ونص، خمسة وعشرين ألف، مية ألف، مليون، دولار، دولارين ونص، '
       'كرتونتين ضرب 12، دزينة، غرام، مل، لتر، كيلو، مبيع، سعر، جملة، تكلفة، شراء، مشتراه.';
 
   static const String extractionSystemPrompt = '''
@@ -51,6 +63,7 @@ class GroqVoiceService {
 1. افهم اللهجة السورية/الشامية والأرقام المكتوبة بالكلمات أو الأرقام بدقة:
    - "مية" / "مئة" = 100، "ميتين" = 200، "تلت مية" = 300، "أربع مية" = 400، "خمس مية" = 500.
    - "مية ألف" = 100000، "28 ألف" = 28000، "ألفين ونص" = 2500، "تلاتة ونص" مع ألف/ليرة = 3500.
+   - "مليون" = 1000000، "مليون ونص" = 1500000، "مليون وميتين ألف" = 1200000.
    - "دولار ونص" = 1.5 بعملة "usd"، "دولارين" = 2 بعملة "usd"، "دولارين ونص" = 2.5 بعملة "usd".
    - "دزينة" = 12، "دزينتين" = 24، "نص دزينة" = 6.
    - "كرتونتين ضرب 12" = 24، "3 كراتين ضرب 6" = 18.
@@ -60,7 +73,7 @@ class GroqVoiceService {
 4. ميّز بدقة بين:
    - سعر البيع (price): (سعر البيع، سعر المبيع، السعر، سعر، مبيع، بيع، بـ، مفرق، يباع).
    - سعر التكلفة (cost): (سعر التكلفة، التكلفة، تكلفة، سعر الجملة، الجملة، جملة، سعر الشراء، الشراء، شراء، مشتراه، راس مال، علينا، كلفته). لا تضع عبارة سعر التكلفة أو التصنيف داخل حقل name أبداً.
-5. حدّد unit كـ "kg" إذا كانت المادة تُجرد بالكيلو أو الكيلوغرام بدون ذكر عدد قطع/عبوات (مثل: "حليب 10 كيلوغرام" ← quantity: 10، unit: "kg"، name: "حليب")، وإلا "piece".
+5. حدّد unit كـ "kg" إذا كانت المادة تُجرد بالكيلو أو الكيلوغرام بدون ذكر عدد قطع/عبوات (مثل: "حليب 10 كيلوغرام" ← quantity: 10، unit: "kg"، name: "حليب"، و"جبنة 2 كيلو ونص" ← quantity: 2.5، unit: "kg")، وإلا "piece".
 6. إذا ذكر الموظف تصنيفاً صريحاً (مثل: "تصنيف غذائيات" أو "تصنيف منظفات") فاعتمد التصنيف المذكور حرفياً في حقل category واحذفه من name؛ وإلا استنتج تصنيفاً مناسباً (غذائيات، مشروبات، زيوت وسمنة، معلبات، منظفات، ألبان وأجبان، سكاكر وشوكولا، حبوب وبقوليات، معكرونة وأرز، بهارات وتوابل، مخبوزات، عناية شخصية، عام).
 7. إذا لم يُذكر أي حقل (مثل التكلفة أو السعر أو الكمية)، أرجع قيمته null وأضف اسمه إلى missingFields ولا تخترع أي رقم أبداً.
 ''';
@@ -142,7 +155,6 @@ class GroqVoiceService {
     final activeWhisper =
         whisperModel.trim().isEmpty ? defaultWhisperModel : whisperModel.trim();
 
-    // Step 1: Audio -> Accurate Arabic Transcript via Groq Whisper
     final transcript = await _transcribeWithRetry(
       audioBytes: audioBytes,
       apiKey: trimmedKey,
@@ -152,14 +164,12 @@ class GroqVoiceService {
 
     final fallbackParser = localParser ?? LocalArabicParser();
 
-    // Option A: Local offline parser directly on Whisper transcript
     if (useLocalParserOnly) {
       return fallbackParser.parse(transcript);
     }
 
-    // Option B: Smart LLM JSON extraction on Whisper transcript (with graceful fallback)
-    final activeLlm =
-        llmModel.trim().isEmpty ? defaultLlmModel : llmModel.trim();
+    final migrated = migrateModel(llmModel);
+    final activeLlm = migrated.isEmpty ? defaultLlmModel : migrated;
     try {
       return await _extractFieldsWithFallback(
         transcript: transcript,
@@ -167,9 +177,10 @@ class GroqVoiceService {
         primaryLlmModel: activeLlm,
         baseEndpoint: base,
       );
-    } on GroqVoiceException {
-      // Never lose a successful Whisper transcription if LLM is momentarily busy
-      return fallbackParser.parse(transcript);
+    } on GroqVoiceException catch (e) {
+      return fallbackParser
+          .parse(transcript)
+          .copyWithWarning('استُخدم المحلّل المحلي بدل الذكي: ${e.message}');
     }
   }
 
@@ -192,9 +203,12 @@ class GroqVoiceService {
         lastError = e;
         final shouldRetry = attempt < maxRetries && e.isOverloadOrRateLimit;
         if (!shouldRetry) rethrow;
-        final delayMs = initialRetryDelay.inMilliseconds * (1 << attempt);
-        if (delayMs > 0) {
-          await Future<void>.delayed(Duration(milliseconds: delayMs));
+        final fallbackDelay = Duration(
+          milliseconds: initialRetryDelay.inMilliseconds * (1 << attempt),
+        );
+        final delay = e.retryAfter ?? fallbackDelay;
+        if (delay > Duration.zero) {
+          await Future<void>.delayed(delay);
         }
       }
     }
@@ -230,6 +244,11 @@ class GroqVoiceService {
     } on SocketException {
       throw const GroqVoiceException(
         'لا يوجد اتصال بالإنترنت حالياً.',
+        isNetworkError: true,
+      );
+    } on IOException catch (e) {
+      throw GroqVoiceException(
+        'تعذّر إنشاء اتصال آمن بالخادم: $e',
         isNetworkError: true,
       );
     } on TimeoutException {
@@ -282,7 +301,9 @@ class GroqVoiceService {
       );
     } on GroqVoiceException catch (e) {
       final canFallback = primaryLlmModel != defaultLlmFallbackModel &&
-          (e.isOverloadOrRateLimit || e.statusCode == 404);
+          (e.isOverloadOrRateLimit ||
+              e.statusCode == 404 ||
+              e.isModelUnavailable);
       if (!canFallback) rethrow;
       return _sendChatExtractionRequest(
         transcript: transcript,
@@ -334,6 +355,11 @@ class GroqVoiceService {
         'لا يوجد اتصال بالإنترنت حالياً.',
         isNetworkError: true,
       );
+    } on IOException catch (e) {
+      throw GroqVoiceException(
+        'تعذّر إنشاء اتصال آمن بالخادم: $e',
+        isNetworkError: true,
+      );
     } on TimeoutException {
       throw const GroqVoiceException(
         'انتهت مهلة استخراج البيانات من Groq.',
@@ -368,7 +394,6 @@ class GroqVoiceService {
         throw const GroqVoiceException('ناتج Groq LLM ليس كائن JSON صالحاً.');
       }
 
-      // Always keep the authoritative Whisper transcript if LLM returned empty
       final llmTranscript = (parsedMap['transcript'] ?? '').toString().trim();
       if (llmTranscript.isEmpty) {
         parsedMap['transcript'] = transcript;
@@ -384,18 +409,33 @@ class GroqVoiceService {
 
   GroqVoiceException _buildHttpError(String label, http.Response response) {
     String detail = 'رمز الخطأ ${response.statusCode}';
+    bool isModelUnavailable = false;
     try {
       final errJson = jsonDecode(response.body);
       if (errJson is Map && errJson['error'] is Map) {
         final msg = errJson['error']['message'];
         if (msg != null) detail = '$detail: $msg';
+        final code = errJson['error']['code'];
+        isModelUnavailable =
+            code == 'model_decommissioned' || code == 'model_not_found';
       }
     } catch (_) {}
     return GroqVoiceException(
       'فشل طلب $label ($detail)',
       isNetworkError: response.statusCode >= 500 || response.statusCode == 429,
       statusCode: response.statusCode,
+      retryAfter: _parseRetryAfter(response.headers['retry-after']),
+      isModelUnavailable: isModelUnavailable,
     );
+  }
+
+  static Duration? _parseRetryAfter(String? header) {
+    if (header == null || header.trim().isEmpty) return null;
+    final secs = int.tryParse(header.trim());
+    if (secs != null && secs > 0) {
+      return Duration(seconds: secs.clamp(1, 300));
+    }
+    return null;
   }
 
   String _normalizeBaseUrl(String endpoint) {

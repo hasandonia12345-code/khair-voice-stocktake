@@ -74,7 +74,7 @@ class _KhairVoiceStocktakeAppState extends State<KhairVoiceStocktakeApp>
           child: child ?? const SizedBox.shrink(),
         );
       },
-      home: ZonesScreen(controller: controller),
+      home: ZonesScreen(controller: widget.controller),
     );
   }
 }

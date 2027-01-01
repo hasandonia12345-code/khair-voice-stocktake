@@ -6,18 +6,20 @@ import 'package:path_provider/path_provider.dart';
 import 'package:record/record.dart';
 
 class AudioRecorderService {
-  final AudioRecorder _recorder = AudioRecorder();
+  AudioRecorder? _recorder;
   String? _currentPath;
   bool _isRecording = false;
+
+  AudioRecorder get _instance => _recorder ??= AudioRecorder();
 
   bool get isRecording => _isRecording;
 
   Future<bool> hasPermission() async {
-    return _recorder.hasPermission();
+    return _instance.hasPermission();
   }
 
   Stream<double> get amplitudeStream {
-    return _recorder
+    return _instance
         .onAmplitudeChanged(const Duration(milliseconds: 80))
         .map((amp) {
       // Normalize dBFS (-50..0) to 0.0..1.0
@@ -27,7 +29,7 @@ class AudioRecorderService {
   }
 
   Future<String?> startRecording() async {
-    final permitted = await _recorder.hasPermission();
+    final permitted = await _instance.hasPermission();
     if (!permitted) return null;
 
     final docsDir = await getApplicationDocumentsDirectory();
@@ -46,15 +48,15 @@ class AudioRecorderService {
       bitRate: 96000,
     );
 
-    await _recorder.start(config, path: path);
+    await _instance.start(config, path: path);
     _currentPath = path;
     _isRecording = true;
     return path;
   }
 
   Future<String?> stopRecording() async {
-    if (!_isRecording) return null;
-    final path = await _recorder.stop();
+    if (!_isRecording || _recorder == null) return null;
+    final path = await _recorder!.stop();
     _isRecording = false;
     final result = path ?? _currentPath;
     _currentPath = null;
@@ -62,8 +64,8 @@ class AudioRecorderService {
   }
 
   Future<void> cancelRecording() async {
-    if (_isRecording) {
-      await _recorder.cancel();
+    if (_isRecording && _recorder != null) {
+      await _recorder!.cancel();
       _isRecording = false;
     }
     if (_currentPath != null) {
@@ -76,6 +78,12 @@ class AudioRecorderService {
   }
 
   Future<void> dispose() async {
-    await _recorder.dispose();
+    final rec = _recorder;
+    _recorder = null;
+    if (rec != null) {
+      try {
+        await rec.dispose();
+      } catch (_) {}
+    }
   }
 }

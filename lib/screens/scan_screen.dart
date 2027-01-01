@@ -35,7 +35,7 @@ class _ScanScreenState extends State<ScanScreen> with WidgetsBindingObserver {
   static const Duration _minRecordDuration = Duration(milliseconds: 700);
   static const int _maxRecordSeconds = 60;
 
-  late final MobileScannerController _scannerController;
+  MobileScannerController? _scannerController;
   final AudioRecorderService _recorder = AudioRecorderService();
   final TextEditingController _hidController = TextEditingController();
   final FocusNode _hidFocusNode = FocusNode();
@@ -91,18 +91,9 @@ class _ScanScreenState extends State<ScanScreen> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     _cameraEnabled = widget.enableCameraByDefault;
-    _scannerController = MobileScannerController(
-      formats: const [
-        BarcodeFormat.ean13,
-        BarcodeFormat.ean8,
-        BarcodeFormat.upcA,
-        BarcodeFormat.upcE,
-        BarcodeFormat.code128,
-        BarcodeFormat.itf,
-        BarcodeFormat.qrCode,
-      ],
-      detectionSpeed: DetectionSpeed.normal,
-    );
+    if (_cameraEnabled) {
+      _ensureScannerController();
+    }
 
     WidgetsBinding.instance.addObserver(this);
     widget.controller.addListener(_onControllerUpdated);
@@ -125,6 +116,21 @@ class _ScanScreenState extends State<ScanScreen> with WidgetsBindingObserver {
     try {
       await WakelockPlus.toggle(enable: enable);
     } catch (_) {}
+  }
+
+  MobileScannerController _ensureScannerController() {
+    return _scannerController ??= MobileScannerController(
+      formats: const [
+        BarcodeFormat.ean13,
+        BarcodeFormat.ean8,
+        BarcodeFormat.upcA,
+        BarcodeFormat.upcE,
+        BarcodeFormat.code128,
+        BarcodeFormat.itf,
+        BarcodeFormat.qrCode,
+      ],
+      detectionSpeed: DetectionSpeed.normal,
+    );
   }
 
   void _onControllerUpdated() {
@@ -156,7 +162,7 @@ class _ScanScreenState extends State<ScanScreen> with WidgetsBindingObserver {
     _recordTimer?.cancel();
     _ampSub?.cancel();
     _recorder.dispose();
-    _scannerController.dispose();
+    _scannerController?.dispose();
     _hidController.dispose();
     _hidFocusNode.dispose();
     _qtyFocusNode.dispose();
@@ -1028,7 +1034,7 @@ class _ScanScreenState extends State<ScanScreen> with WidgetsBindingObserver {
   Future<void> _openAudioQueueScreen() async {
     if (_cameraEnabled) {
       try {
-        await _scannerController.stop();
+        await _scannerController?.stop();
       } catch (_) {}
       if (mounted && _torchOn) {
         setState(() => _torchOn = false);
@@ -1047,7 +1053,7 @@ class _ScanScreenState extends State<ScanScreen> with WidgetsBindingObserver {
       await _loadZoneItems();
       if (_cameraEnabled) {
         try {
-          await _scannerController.start();
+          await _scannerController?.start();
         } catch (_) {}
       }
       _refocusHidIfNeeded();
@@ -1206,7 +1212,7 @@ class _ScanScreenState extends State<ScanScreen> with WidgetsBindingObserver {
                     fit: StackFit.expand,
                     children: [
                       MobileScanner(
-                        controller: _scannerController,
+                        controller: _ensureScannerController(),
                         onDetect: (capture) {
                           for (final barcode in capture.barcodes) {
                             final value = barcode.rawValue;
@@ -1241,7 +1247,7 @@ class _ScanScreenState extends State<ScanScreen> with WidgetsBindingObserver {
                               color: Colors.white,
                             ),
                             onPressed: () async {
-                              await _scannerController.toggleTorch();
+                              await _scannerController?.toggleTorch();
                               if (mounted) {
                                 setState(() => _torchOn = !_torchOn);
                               }
@@ -1264,7 +1270,7 @@ class _ScanScreenState extends State<ScanScreen> with WidgetsBindingObserver {
                                 max: 1.0,
                                 onChanged: (v) async {
                                   setState(() => _zoomFactor = v);
-                                  await _scannerController.setZoomScale(v);
+                                  await _scannerController?.setZoomScale(v);
                                 },
                               ),
                             ),

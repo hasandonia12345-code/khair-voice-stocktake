@@ -8,6 +8,16 @@ import 'package:khair_voice_stocktake/state/stocktake_controller.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+Future<void> _flushAsync(WidgetTester tester) async {
+  for (var i = 0; i < 8; i++) {
+    await tester.pump(const Duration(milliseconds: 25));
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 10)),
+    );
+  }
+  await tester.pumpAndSettle();
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   sqfliteFfiInit();
@@ -17,8 +27,6 @@ void main() {
       (tester) async {
     SharedPreferences.setMockInitialValues({});
 
-    // Use databaseFactoryFfiNoIsolate in widget tests to avoid FakeAsync vs
-    // background worker isolate deadlocks.
     final db = StocktakeDb(
       databaseFactory: databaseFactoryFfiNoIsolate,
       customDbPath: inMemoryDatabasePath,
@@ -31,6 +39,7 @@ void main() {
 
     final zone = await tester.runAsync(() async {
       await controller.init(loadPreferences: false);
+      await controller.updateSettings(soundEnabled: false, persist: false);
       return controller.createZone('رف المشروبات');
     });
 
@@ -46,25 +55,21 @@ void main() {
         ),
       ),
     );
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 30)),
-    );
-    await tester.pumpAndSettle();
+    await _flushAsync(tester);
 
     // 1. Scan barcode 621004501 via HID input
     await tester.enterText(
       find.byKey(const Key('hid_barcode_input')),
       '621004501',
     );
+    await tester.pump();
     await tester.tap(find.byKey(const Key('hid_submit_button')));
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 30)),
-    );
-    await tester.pumpAndSettle();
+    await _flushAsync(tester);
 
-    expect(find.textContaining('621004501'), findsOneWidget);
+    expect(find.text('باركود: 621004501'), findsOneWidget);
 
     // 2. Type product name WITHOUT entering a price (incomplete item)
+    await tester.ensureVisible(find.byKey(const Key('item_name_field')));
     await tester.enterText(
       find.byKey(const Key('item_name_field')),
       'شاي العروسة',
@@ -76,11 +81,9 @@ void main() {
       find.byKey(const Key('hid_barcode_input')),
       '621004501',
     );
+    await tester.pump();
     await tester.tap(find.byKey(const Key('hid_submit_button')));
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 30)),
-    );
-    await tester.pumpAndSettle();
+    await _flushAsync(tester);
 
     final nameField = tester.widget<TextField>(
       find.byKey(const Key('item_name_field')),
@@ -92,13 +95,11 @@ void main() {
       find.byKey(const Key('hid_barcode_input')),
       '621004502',
     );
+    await tester.pump();
     await tester.tap(find.byKey(const Key('hid_submit_button')));
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 50)),
-    );
-    await tester.pumpAndSettle();
+    await _flushAsync(tester);
 
-    expect(find.textContaining('621004502'), findsOneWidget);
+    expect(find.text('باركود: 621004502'), findsOneWidget);
 
     final persisted = await tester.runAsync(
       () => controller.findByBarcode('621004501'),
@@ -108,9 +109,9 @@ void main() {
     expect(persisted!.first.name, 'شاي العروسة');
     expect(persisted.first.status, StocktakeItemStatus.parsed);
 
-    // Unmount widget and flush pending debounce timer cleanly before closing DB
+    // Unmount widget and flush any pending timers cleanly before closing DB
     await tester.pumpWidget(const SizedBox.shrink());
-    await tester.pump(const Duration(seconds: 1));
+    await tester.pump(const Duration(seconds: 3));
     await tester.runAsync(() async {
       controller.dispose();
       await db.close();
